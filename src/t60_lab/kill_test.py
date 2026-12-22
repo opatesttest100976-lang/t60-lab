@@ -21,6 +21,117 @@ from t60_lab.quant import (
 
 _FTR_TO_INDEX: dict[str, int] = {"H": 0, "D": 1, "A": 2}
 
+# Descriptive plain-English column names for human-readable report tables.
+# Canonical snake_case names stay intact in DataFrames, Parquet files, and tests.
+REPORT_COLUMN_LABELS: dict[str, str] = {
+    # Shared identifiers
+    "cohort": "League Group",
+    "div": "League Code",
+    "country": "Country",
+    "league_name": "League Name",
+    "season": "Season",
+    "n_matches": "Matches",
+    "n_outcomes": "3-Way Outcomes",
+    "n_bets": "Bets Placed",
+    "n_selections": "Selections",
+    # Completeness & entity resolution tables
+    "ftr_pct": "Has Match Result (%)",
+    "pin_open_pct": "Has Pinnacle Open 1X2 (%)",
+    "pin_close_pct": "Has Pinnacle Close 1X2 (%)",
+    "b365_close_pct": "Has Bet365 Close 1X2 (%)",
+    "pin_ou_close_pct": "Has Pinnacle Close O/U 2.5 (%)",
+    "pin_ah_close_pct": "Has Pinnacle Close AH (%)",
+    "home_matched": "Home Team Rated",
+    "away_matched": "Away Team Rated",
+    "both_matched": "Both Teams Rated",
+    "match_rate_pct": "Rating Coverage (%)",
+    # Vig hurdle tables
+    "pin_1x2_open_vig_mean": "Pinnacle 1X2 Open Margin",
+    "pin_1x2_close_vig_mean": "Pinnacle 1X2 Close Margin",
+    "pin_ah_open_vig_mean": "Pinnacle AH Open Margin",
+    "pin_ah_close_vig_mean": "Pinnacle AH Close Margin",
+    "pin_ou_open_vig_mean": "Pinnacle O/U 2.5 Open Margin",
+    "pin_ou_close_vig_mean": "Pinnacle O/U 2.5 Close Margin",
+    "b365_1x2_open_vig_mean": "Bet365 1X2 Open Margin",
+    "b365_1x2_close_vig_mean": "Bet365 1X2 Close Margin",
+    # Cohort comparison table
+    "pin_1x2_vig_pct": "Pinnacle 1X2 Close Margin (%)",
+    "pin_ah_vig_pct": "Pinnacle AH Close Margin (%)",
+    "pin_ou_vig_pct": "Pinnacle O/U 2.5 Close Margin (%)",
+    "b365_1x2_vig_pct": "Bet365 1X2 Close Margin (%)",
+    "mean_abs_move_pct": "Avg Probability Move Open->Close (pp)",
+    "steam_gt_3pct_rate": "Big Move >3pp Rate (%)",
+    "pos_clv_rate_pct": "Beat Closing Price Rate (%)",
+    # Line movement & ranking tables
+    "mean_abs_move": "Avg Probability Move (|Close - Open|)",
+    "max_outcome_abs_move_mean": "Avg Largest Probability Move per Match",
+    "steam_gt_3pct": "Share of Moves > 3pp",
+    "steam_gt_5pct": "Share of Moves > 5pp",
+    "match_steam_gt_3pct": "Share of Matches with Move > 3pp",
+    "match_steam_gt_5pct": "Share of Matches with Move > 5pp",
+    "pos_clv_rate": "Share Beating Close Price",
+    "pos_clv_mean": "Avg Gain When Beating Close",
+    "mean_early_clv": "Avg Early-vs-Close Value",
+    "priority_rank": "Move #2 Priority Rank",
+    "vig_hurdle": "Same-Market 1X2 Close Margin",
+    "move_to_vig_ratio": "Move-to-Margin Ratio (Relative Heuristic)",
+    "oracle_early_clv_upper_bound": "Oracle Early CLV Upper Bound (Hindsight)",
+    # Phantom longshot & naive favorite tables
+    "mean_odds_open": "Avg Opening Decimal Odds",
+    "realized_hit_rate": "Actual Win Rate",
+    "mean_p_mult": "Fair Prob (Multiplicative)",
+    "mean_p_pow": "Fair Prob (Power)",
+    "mean_p_shin": "Fair Prob (Shin)",
+    "mean_p_wc": "Fair Prob (Worst-Case)",
+    "mean_p_close_shin": "Closing Fair Prob (Shin)",
+    "bias_mult": "Overestimate Bias (Mult)",
+    "bias_pow": "Overestimate Bias (Power)",
+    "bias_shin": "Overestimate Bias (Shin)",
+    "mult_minus_shin": "Phantom Edge (Mult - Shin)",
+    "pow_minus_shin": "Diff (Power - Shin)",
+    "realized_roi_open": "Flat-Stake Profit/Bet (ROI)",
+    "win_rate": "Win Rate",
+    "mean_p_open_shin": "Opening Fair Prob (Shin)",
+    "mean_clv_vs_close_shin": "Avg CLV vs Close (Shin)",
+    "total_profit_units": "Total Profit (1u Flat)",
+    # Calibration benchmark
+    "model": "Probability Model",
+    "brier_score": "Brier Score (Lower Better)",
+    "log_loss": "Log-Loss (Lower Better)",
+    # Strategy lab & odds bands
+    "strategy_id": "Strategy ID",
+    "strategy_name": "Strategy Description",
+    "split": "Time Split",
+    "mean_odds": "Avg Taken Odds",
+    "flat_roi": "ROI (per Unit Staked)",
+    "total_units": "Net Profit (Units)",
+    "max_drawdown_units": "Max Drawdown (Units)",
+    "data_caveat": "Caveat / Realism Note",
+    "odds_band": "Opening Odds Band",
+    "hit_rate": "Actual Hit Rate",
+    "shin_bias": "Shin Bias (Prob - Actual)",
+}
+
+
+def format_report_table(
+    df: pl.DataFrame,
+    labels: dict[str, str] | None = None,
+) -> pl.DataFrame:
+    """Return a copy of ``df`` with human-readable column names for display/export.
+
+    Canonical snake_case names are preserved in the input DataFrame and Parquet files.
+    """
+    mapping = labels if labels is not None else REPORT_COLUMN_LABELS
+    used: set[str] = set(df.columns)
+    rename_map: dict[str, str] = {}
+    for col in df.columns:
+        label = mapping.get(col)
+        if label and label != col and label not in used:
+            rename_map[col] = label
+            used.discard(col)
+            used.add(label)
+    return df.rename(rename_map) if rename_map else df
+
 
 def _valid_odds_tuple(values: Sequence[object]) -> list[float] | None:
     odds: list[float] = []
@@ -170,10 +281,16 @@ def enrich_with_devigged_probs(
         if has_elo:
             he, ae = home_elos[i], away_elos[i]
             if he is not None and ae is not None:
-                pe = elo_1x2_probs(float(he), float(ae), home_adv=home_adv, draw_scale=draw_scale)
-                derived["elo_p_h"].append(pe[0])
-                derived["elo_p_d"].append(pe[1])
-                derived["elo_p_a"].append(pe[2])
+                he_f, ae_f = float(he), float(ae)
+                if math.isfinite(he_f) and math.isfinite(ae_f):
+                    pe = elo_1x2_probs(he_f, ae_f, home_adv=home_adv, draw_scale=draw_scale)
+                    derived["elo_p_h"].append(pe[0])
+                    derived["elo_p_d"].append(pe[1])
+                    derived["elo_p_a"].append(pe[2])
+                else:
+                    derived["elo_p_h"].append(None)
+                    derived["elo_p_d"].append(None)
+                    derived["elo_p_a"].append(None)
             else:
                 derived["elo_p_h"].append(None)
                 derived["elo_p_d"].append(None)
@@ -207,7 +324,7 @@ def league_vig_summary(enriched_df: pl.DataFrame) -> pl.DataFrame:
 
 
 def line_movement_summary(enriched_df: pl.DataFrame) -> pl.DataFrame:
-    """Summarize opening-to-closing probability movement, steam rates, and early CLV headroom."""
+    """Summarize opening-to-closing probability movement, steam rates, and early CLV."""
     query = """
         WITH valid AS (
             SELECT *
@@ -298,7 +415,7 @@ def phantom_longshot_audit(
     enriched_df: pl.DataFrame,
     min_odds: float = 5.0,
 ) -> pl.DataFrame:
-    """Audit Multiplicative vs Power vs Shin devigging distortion on longshots (O >= min_odds)."""
+    """Audit Multiplicative vs Power vs Shin devigging distortion on O >= min_odds."""
     threshold = float(min_odds)
     query = f"""
         WITH long_rows AS (
@@ -437,48 +554,50 @@ def naive_favorite_kill_test(
     return query_duckdb_polars({"enriched": enriched_df}, query)
 
 
+def _resolve_elo_model_label(enriched_df: pl.DataFrame) -> str:
+    if "elo_source" not in enriched_df.columns:
+        return "club_elo_1x2"
+    sources = [
+        str(val)
+        for val in enriched_df["elo_source"].drop_nulls().unique().to_list()
+        if str(val).strip()
+    ]
+    if len(sources) == 1:
+        src = sources[0]
+        return src if src.endswith("_1x2") else f"{src}_1x2"
+    if len(sources) > 1:
+        return "mixed_elo_1x2"
+    return "club_elo_1x2"
+
+
 def calibration_benchmark(enriched_df: pl.DataFrame) -> pl.DataFrame:
-    """Compare multi-class Brier score and log-loss across Pinnacle lines and Club Elo."""
+    """Compare multi-class Brier score and log-loss on a common-support match intersection."""
     cols = set(enriched_df.columns)
+    elo_label = _resolve_elo_model_label(enriched_df)
     candidates: list[tuple[str, str, str, str]] = [
         ("pinnacle_close_shin", "pin_close_shin_h", "pin_close_shin_d", "pin_close_shin_a"),
         ("pinnacle_open_shin", "pin_open_shin_h", "pin_open_shin_d", "pin_open_shin_a"),
         ("pinnacle_open_mult", "pin_open_mult_h", "pin_open_mult_d", "pin_open_mult_a"),
-        ("club_elo_1x2", "elo_p_h", "elo_p_d", "elo_p_a"),
+        (elo_label, "elo_p_h", "elo_p_d", "elo_p_a"),
     ]
 
-    rows: list[dict[str, object]] = []
+    active_candidates: list[tuple[str, str, str, str]] = []
     for model_name, col_h, col_d, col_a in candidates:
         if not ({col_h, col_d, col_a, "ftr"} <= cols):
             continue
-        subset = enriched_df.filter(
+        has_any = enriched_df.filter(
             pl.col("ftr").is_in(["H", "D", "A"])
             & pl.col(col_h).is_not_null()
             & pl.col(col_d).is_not_null()
             & pl.col(col_a).is_not_null()
-        )
-        if subset.height == 0:
-            continue
-        probs_matrix = [
-            [float(h), float(d), float(a)]
-            for h, d, a in zip(
-                subset[col_h].to_list(),
-                subset[col_d].to_list(),
-                subset[col_a].to_list(),
-                strict=True,
-            )
-        ]
-        actuals = [_FTR_TO_INDEX[str(res)] for res in subset["ftr"].to_list()]
-        rows.append(
-            {
-                "model": model_name,
-                "n_matches": subset.height,
-                "brier_score": multiclass_brier_score(probs_matrix, actuals),
-                "log_loss": multiclass_log_loss(probs_matrix, actuals),
-            }
-        )
+            & pl.col(col_h).is_finite()
+            & pl.col(col_d).is_finite()
+            & pl.col(col_a).is_finite()
+        ).height > 0
+        if has_any:
+            active_candidates.append((model_name, col_h, col_d, col_a))
 
-    if not rows:
+    if not active_candidates:
         return pl.DataFrame(
             schema={
                 "model": pl.Utf8,
@@ -487,11 +606,62 @@ def calibration_benchmark(enriched_df: pl.DataFrame) -> pl.DataFrame:
                 "log_loss": pl.Float64,
             }
         )
+
+    # Common-support intersection: every model is evaluated on the exact same matches.
+    support_expr = pl.col("ftr").is_in(["H", "D", "A"])
+    for _, col_h, col_d, col_a in active_candidates:
+        support_expr = (
+            support_expr
+            & pl.col(col_h).is_not_null()
+            & pl.col(col_d).is_not_null()
+            & pl.col(col_a).is_not_null()
+            & pl.col(col_h).is_finite()
+            & pl.col(col_d).is_finite()
+            & pl.col(col_a).is_finite()
+        )
+    common_df = enriched_df.filter(support_expr)
+    if common_df.height == 0:
+        return pl.DataFrame(
+            schema={
+                "model": pl.Utf8,
+                "n_matches": pl.Int64,
+                "brier_score": pl.Float64,
+                "log_loss": pl.Float64,
+            }
+        )
+
+    actuals = [_FTR_TO_INDEX[str(res)] for res in common_df["ftr"].to_list()]
+    rows: list[dict[str, object]] = []
+    for model_name, col_h, col_d, col_a in active_candidates:
+        probs_matrix = [
+            [float(h), float(d), float(a)]
+            for h, d, a in zip(
+                common_df[col_h].to_list(),
+                common_df[col_d].to_list(),
+                common_df[col_a].to_list(),
+                strict=True,
+            )
+        ]
+        rows.append(
+            {
+                "model": model_name,
+                "n_matches": common_df.height,
+                "brier_score": multiclass_brier_score(probs_matrix, actuals),
+                "log_loss": multiclass_log_loss(probs_matrix, actuals),
+            }
+        )
+
     return pl.DataFrame(rows).sort("log_loss")
 
 
 def rank_target_leagues(vig_df: pl.DataFrame, movement_df: pl.DataFrame) -> pl.DataFrame:
-    """Rank leagues by movement-to-vig headroom for Move #2 (T-60m snapshot recorder)."""
+    """Rank leagues by same-market 1X2 movement-to-vig ratio for Move #2 (T-60m recorder).
+
+    Avoids double-counting vig or mixing 2-way AH vig with 3-way 1X2 opening-vs-closing
+    CLV. ``move_to_vig_ratio`` is a relative ranking heuristic, not an exact single-outcome
+    break-even threshold. ``oracle_early_clv_upper_bound`` is reported strictly as a
+    hindsight diagnostic.
+    """
     query = """
         WITH joined AS (
             SELECT
@@ -500,13 +670,14 @@ def rank_target_leagues(vig_df: pl.DataFrame, movement_df: pl.DataFrame) -> pl.D
                 v.league_name,
                 m.n_matches,
                 v.pin_1x2_close_vig_mean,
-                COALESCE(v.pin_ah_close_vig_mean, v.pin_1x2_close_vig_mean) AS vig_hurdle,
+                v.pin_ah_close_vig_mean,
+                v.pin_1x2_close_vig_mean AS vig_hurdle,
                 m.mean_abs_move,
                 m.steam_gt_3pct,
                 m.steam_gt_5pct,
                 m.pos_clv_rate,
                 COALESCE(m.pos_clv_mean, 0.0) AS pos_clv_mean,
-                (m.pos_clv_rate * COALESCE(m.pos_clv_mean, 0.0)) AS expected_early_headroom
+                (m.pos_clv_rate * COALESCE(m.pos_clv_mean, 0.0)) AS oracle_early_clv_upper_bound
             FROM vig v
             JOIN move m
               ON v.cohort = m.cohort AND v.div = m.div AND v.league_name = m.league_name
@@ -514,15 +685,14 @@ def rank_target_leagues(vig_df: pl.DataFrame, movement_df: pl.DataFrame) -> pl.D
         scored AS (
             SELECT
                 *,
-                expected_early_headroom - vig_hurdle AS headroom_minus_vig,
-                mean_abs_move / NULLIF(pin_1x2_close_vig_mean, 0.0) AS move_to_vig_ratio,
-                expected_early_headroom / NULLIF(vig_hurdle, 0.0) AS headroom_to_vig_ratio
+                mean_abs_move / NULLIF(pin_1x2_close_vig_mean, 0.0) AS move_to_vig_ratio
             FROM joined
         )
         SELECT
             ROW_NUMBER() OVER (
-                ORDER BY headroom_to_vig_ratio DESC NULLS LAST,
-                         move_to_vig_ratio DESC NULLS LAST,
+                ORDER BY move_to_vig_ratio DESC NULLS LAST,
+                         steam_gt_3pct DESC NULLS LAST,
+                         pos_clv_rate DESC NULLS LAST,
                          div ASC
             ) AS priority_rank,
             cohort,
@@ -530,16 +700,15 @@ def rank_target_leagues(vig_df: pl.DataFrame, movement_df: pl.DataFrame) -> pl.D
             league_name,
             n_matches,
             pin_1x2_close_vig_mean,
+            pin_ah_close_vig_mean,
             vig_hurdle,
             mean_abs_move,
             steam_gt_3pct,
             steam_gt_5pct,
             pos_clv_rate,
             pos_clv_mean,
-            expected_early_headroom,
-            headroom_minus_vig,
             move_to_vig_ratio,
-            headroom_to_vig_ratio
+            oracle_early_clv_upper_bound
         FROM scored
         ORDER BY priority_rank ASC
     """

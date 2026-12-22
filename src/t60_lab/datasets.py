@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
+import logging
 import math
 import re
 import tempfile
@@ -25,6 +26,10 @@ from urllib.parse import quote
 import duckdb
 import httpx
 import polars as pl
+
+from t60_lab.quant import elo_expected_and_update, elo_mean_revert
+
+logger = logging.getLogger(__name__)
 
 FOOTBALL_DATA_URL = "https://www.football-data.co.uk/mmz4281/{season}/{div}.csv"
 CLUB_ELO_URL = "http://api.clubelo.com/{target}"
@@ -52,12 +57,16 @@ LEAGUE_COHORTS: dict[str, LeagueSpec] = {
     "E1": LeagueSpec(
         div="E1", cohort="secondary_5", country="ENG", level=2, name="EFL Championship"
     ),
-    "D2": LeagueSpec(div="D2", cohort="secondary_5", country="GER", level=2, name="2. Bundesliga"),
+    "D2": LeagueSpec(
+        div="D2", cohort="secondary_5", country="GER", level=2, name="2. Bundesliga"
+    ),
     "N1": LeagueSpec(div="N1", cohort="secondary_5", country="NED", level=1, name="Eredivisie"),
     "B1": LeagueSpec(
         div="B1", cohort="secondary_5", country="BEL", level=1, name="Belgian Pro League"
     ),
-    "P1": LeagueSpec(div="P1", cohort="secondary_5", country="POR", level=1, name="Primeira Liga"),
+    "P1": LeagueSpec(
+        div="P1", cohort="secondary_5", country="POR", level=1, name="Primeira Liga"
+    ),
 }
 
 FOOTBALL_DATA_SCHEMA: dict[str, pl.DataType] = {
@@ -573,7 +582,9 @@ def load_football_data_cohort(
                 )
 
     matches_df = (
-        pl.concat(frames, how="vertical") if frames else pl.DataFrame(schema=FOOTBALL_DATA_SCHEMA)
+        pl.concat(frames, how="vertical")
+        if frames
+        else pl.DataFrame(schema=FOOTBALL_DATA_SCHEMA)
     )
     audit_df = pl.DataFrame(audit_rows)
     return matches_df, audit_df
@@ -813,11 +824,21 @@ def load_club_elo_for_matches(
     seasons: Sequence[str] = DEFAULT_SEASONS,
     discovery_dates: Sequence[str] | None = None,
     refresh: bool = False,
-    timeout: float = 30.0,
+    timeout: float = 10.0,
+    max_consecutive_failures: int = 2,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Discover Club Elo universe, resolve entities, and fetch per-club Elo histories."""
-    dates = list(discovery_dates) if discovery_dates is not None else season_start_dates(seasons)
+    """Discover Club Elo universe, resolve entities, and fetch per-club Elo histories.
+
+    Uses fail-fast abort after ``max_consecutive_failures`` consecutive HTTP errors so
+    an unreachable ``api.clubelo.com`` never stalls runs for minutes. Prefer
+    ``compute_pit_elo`` for 100% coverage without external API dependency.
+    """
+    dates = (
+        list(discovery_dates) if discovery_dates is not None else season_start_dates(seasons)
+    )
     universe_frames: list[pl.DataFrame] = []
+    consecutive_failures = 0
+    aborted = False
     with httpx.Client(follow_redirects=True, timeout=timeout) as client:
         for date_iso in dates:
             try:
@@ -828,8 +849,26 @@ def load_club_elo_for_matches(
                     refresh=refresh,
                     timeout=timeout,
                 )
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
+                consecutive_failures += 1
+                logger.warning(
+                    "Club Elo snapshot failed for %s (%s: %s) [%d/%d].",
+                    date_iso,
+                    type(exc).__name__,
+                    exc,
+                    consecutive_failures,
+                    max_consecutive_failures,
+                )
+                if consecutive_failures >= max_consecutive_failures:
+                    logger.warning(
+                        "Aborting external Club Elo discovery after %d consecutive failures. "
+                        "Use built-in compute_pit_elo() for reliable 100%% coverage.",
+                        consecutive_failures,
+                    )
+                    aborted = True
+                    break
                 continue
+            consecutive_failures = 0
             if snap.height > 0:
                 universe_frames.append(snap)
 
@@ -840,6 +879,9 @@ def load_club_elo_for_matches(
         )
         entity_map_df = build_entity_resolution_map(matches_df, universe_df)
 
+        if aborted and universe_df.height == 0:
+            return pl.DataFrame(schema=CLUB_ELO_SCHEMA), entity_map_df
+
         matched_clubs = sorted(
             {
                 str(val)
@@ -848,6 +890,7 @@ def load_club_elo_for_matches(
             }
         )
         history_frames: list[pl.DataFrame] = []
+        consecutive_failures = 0
         for club in matched_clubs:
             try:
                 hist = fetch_club_elo_history(
@@ -857,8 +900,25 @@ def load_club_elo_for_matches(
                     refresh=refresh,
                     timeout=timeout,
                 )
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
+                consecutive_failures += 1
+                logger.warning(
+                    "Club Elo history failed for %s (%s: %s) [%d/%d].",
+                    club,
+                    type(exc).__name__,
+                    exc,
+                    consecutive_failures,
+                    max_consecutive_failures,
+                )
+                if consecutive_failures >= max_consecutive_failures:
+                    logger.warning(
+                        "Aborting external Club Elo history downloads after %d "
+                        "consecutive failures.",
+                        consecutive_failures,
+                    )
+                    break
                 continue
+            consecutive_failures = 0
             if hist.height > 0:
                 history_frames.append(hist)
 
@@ -868,6 +928,235 @@ def load_club_elo_for_matches(
         else pl.DataFrame(schema=CLUB_ELO_SCHEMA)
     )
     return history_df, entity_map_df
+
+
+def compute_pit_elo(
+    matches_df: pl.DataFrame,
+    *,
+    base_elo: float = 1500.0,
+    league_base_elos: dict[str, float] | None = None,
+    home_adv: float = 65.0,
+    k_factor: float = 20.0,
+    draw_scale: float = 0.75,
+    expected_mode: str = "davidson",
+    gd_mode: str = "wfe",
+    season_reversion: float = 0.25,
+    warmup_matches_df: pl.DataFrame | None = None,
+    elo_source: str = "built_in_pit_elo",
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Compute leak-free internal point-in-time Elo ratings directly from match results.
+
+    Strictly sorts matches by ``(match_date, kickoff_time, div, home_team, away_team)``
+    and snapshots pre-match ``(home_elo, away_elo)`` BEFORE inspecting scores or updating
+    ratings. Tracks clubs across divisions by ``(country, club_name)`` so promoted and
+    relegated teams carry their earned rating into new seasons with optional mean reversion.
+
+    Returns ``(pit_matches_df, elo_history_df, entity_map_df)`` with explicit
+    ``elo_source`` provenance (default ``"built_in_pit_elo"``) and 100% coverage.
+    """
+    if matches_df.height == 0:
+        empty_pit = matches_df.with_columns(
+            pl.lit(None, dtype=pl.Utf8).alias("home_club_elo"),
+            pl.lit(None, dtype=pl.Float64).alias("home_elo"),
+            pl.lit(None, dtype=pl.Date).alias("home_elo_from"),
+            pl.lit(None, dtype=pl.Date).alias("home_elo_to"),
+            pl.lit(None, dtype=pl.Utf8).alias("away_club_elo"),
+            pl.lit(None, dtype=pl.Float64).alias("away_elo"),
+            pl.lit(None, dtype=pl.Date).alias("away_elo_from"),
+            pl.lit(None, dtype=pl.Date).alias("away_elo_to"),
+            pl.lit(elo_source, dtype=pl.Utf8).alias("elo_source"),
+        )
+        return (
+            empty_pit,
+            pl.DataFrame(schema=CLUB_ELO_SCHEMA),
+            pl.DataFrame(schema=ENTITY_MAP_SCHEMA),
+        )
+
+    def _target_for_div(div_code: str) -> float:
+        if league_base_elos and div_code in league_base_elos:
+            return float(league_base_elos[div_code])
+        return float(base_elo)
+
+    def _sort_key_cols(df: pl.DataFrame) -> pl.DataFrame:
+        ko_expr = (
+            pl.col("kickoff_time").fill_null("")
+            if "kickoff_time" in df.columns
+            else pl.lit("")
+        )
+        return df.with_columns(ko_expr.alias("_ko_sort")).sort(
+            ["match_date", "_ko_sort", "div", "home_team", "away_team"]
+        )
+
+    ratings: dict[tuple[str, str], float] = {}
+    last_season: dict[tuple[str, str], str] = {}
+    last_div: dict[tuple[str, str], str] = {}
+    last_date: dict[tuple[str, str], dt.date] = {}
+
+    def _prepare_team(key: tuple[str, str], season: str, div_code: str) -> float:
+        if key not in ratings:
+            target = _target_for_div(div_code)
+            ratings[key] = target
+            last_season[key] = season
+            last_div[key] = div_code
+            return target
+        if last_season[key] != season:
+            prev_target = _target_for_div(last_div[key])
+            ratings[key] = elo_mean_revert(
+                ratings[key], target=prev_target, rho=season_reversion
+            )
+            last_season[key] = season
+        last_div[key] = div_code
+        return ratings[key]
+
+    if warmup_matches_df is not None and warmup_matches_df.height > 0:
+        min_target_date = matches_df["match_date"].min()
+        max_warmup_date = warmup_matches_df["match_date"].max()
+        if (
+            min_target_date is not None
+            and max_warmup_date is not None
+            and max_warmup_date >= min_target_date
+        ):
+            raise ValueError(
+                f"warmup_matches_df max date ({max_warmup_date}) must be strictly earlier "
+                f"than matches_df min date ({min_target_date}) to prevent look-ahead leakage."
+            )
+        wu_sorted = _sort_key_cols(warmup_matches_df)
+        wu_has_goals = "fthg" in wu_sorted.columns and "ftag" in wu_sorted.columns
+        for row in wu_sorted.iter_rows(named=True):
+            season = str(row["season"])
+            div_code = str(row["div"])
+            country = str(row["country"])
+            m_date = row["match_date"]
+            h_key = (country, str(row["home_team"]))
+            a_key = (country, str(row["away_team"]))
+            r_h = _prepare_team(h_key, season, div_code)
+            r_a = _prepare_team(a_key, season, div_code)
+            if wu_has_goals and row["fthg"] is not None and row["ftag"] is not None:
+                new_h, new_a, _ = elo_expected_and_update(
+                    r_h,
+                    r_a,
+                    int(row["fthg"]),
+                    int(row["ftag"]),
+                    home_adv=home_adv,
+                    k_factor=k_factor,
+                    draw_scale=draw_scale,
+                    expected_mode=expected_mode,
+                    gd_mode=gd_mode,
+                )
+                ratings[h_key] = new_h
+                ratings[a_key] = new_a
+                last_date[h_key] = m_date
+                last_date[a_key] = m_date
+
+    indexed = matches_df.with_row_index("_orig_row_id")
+    sorted_df = _sort_key_cols(indexed)
+    n_rows = sorted_df.height
+    has_goals = "fthg" in sorted_df.columns and "ftag" in sorted_df.columns
+
+    out_rows: list[dict[str, object]] = []
+    history_rows: list[dict[str, object]] = []
+    entity_keys: set[tuple[str, str, str]] = set()
+    one_day = dt.timedelta(days=1)
+
+    for row in sorted_df.iter_rows(named=True):
+        season = str(row["season"])
+        div_code = str(row["div"])
+        country = str(row["country"])
+        m_date: dt.date = row["match_date"]
+        home_team = str(row["home_team"])
+        away_team = str(row["away_team"])
+        h_key = (country, home_team)
+        a_key = (country, away_team)
+        entity_keys.add((div_code, country, home_team))
+        entity_keys.add((div_code, country, away_team))
+
+        # Snapshot pre-match ratings and strictly-prior interval starts BEFORE update.
+        r_h = _prepare_team(h_key, season, div_code)
+        r_a = _prepare_team(a_key, season, div_code)
+        prev_h = last_date.get(h_key)
+        prev_a = last_date.get(a_key)
+        h_from = prev_h if (prev_h is not None and prev_h < m_date) else (m_date - one_day)
+        a_from = prev_a if (prev_a is not None and prev_a < m_date) else (m_date - one_day)
+
+        spec = LEAGUE_COHORTS.get(div_code)
+        elo_level = spec.level if spec is not None else None
+        out_rows.append(
+            {
+                "_orig_row_id": int(row["_orig_row_id"]),
+                "home_club_elo": home_team,
+                "home_elo": float(r_h),
+                "home_elo_from": h_from,
+                "home_elo_to": m_date,
+                "away_club_elo": away_team,
+                "away_elo": float(r_a),
+                "away_elo_from": a_from,
+                "away_elo_to": m_date,
+                "elo_source": elo_source,
+            }
+        )
+        history_rows.append(
+            {
+                "club_elo_name": home_team,
+                "country": country,
+                "elo_level": elo_level,
+                "elo_rank": None,
+                "elo": float(r_h),
+                "elo_from": h_from,
+                "elo_to": m_date,
+            }
+        )
+        history_rows.append(
+            {
+                "club_elo_name": away_team,
+                "country": country,
+                "elo_level": elo_level,
+                "elo_rank": None,
+                "elo": float(r_a),
+                "elo_from": a_from,
+                "elo_to": m_date,
+            }
+        )
+
+        # Post-match update ONLY after snapshotting pre-match ratings.
+        if has_goals and row["fthg"] is not None and row["ftag"] is not None:
+            new_h, new_a, _ = elo_expected_and_update(
+                r_h,
+                r_a,
+                int(row["fthg"]),
+                int(row["ftag"]),
+                home_adv=home_adv,
+                k_factor=k_factor,
+                draw_scale=draw_scale,
+                expected_mode=expected_mode,
+                gd_mode=gd_mode,
+            )
+            ratings[h_key] = new_h
+            ratings[a_key] = new_a
+            last_date[h_key] = m_date
+            last_date[a_key] = m_date
+
+    elo_cols_df = pl.DataFrame(out_rows).sort("_orig_row_id").drop("_orig_row_id")
+    assert elo_cols_df.height == n_rows
+    pit_matches_df = pl.concat([matches_df, elo_cols_df], how="horizontal")
+
+    elo_history_df = (
+        pl.DataFrame(history_rows, schema=CLUB_ELO_SCHEMA)
+        .unique()
+        .sort(["country", "club_elo_name", "elo_from", "elo_to"])
+    )
+    entity_map_rows = [
+        {
+            "div": div_code,
+            "country": country,
+            "fd_team": club,
+            "club_elo_name": club,
+            "match_method": elo_source,
+            "matched": True,
+        }
+        for div_code, country, club in sorted(entity_keys)
+    ]
+    entity_map_df = pl.DataFrame(entity_map_rows, schema=ENTITY_MAP_SCHEMA)
+    return pit_matches_df, elo_history_df, entity_map_df
 
 
 def entity_resolution_audit(
@@ -916,9 +1205,11 @@ def join_club_elo_pit(
 ) -> pl.DataFrame:
     """Point-in-time DuckDB interval join attaching pre-match Club Elo ratings.
 
-    Enforces `match_date BETWEEN elo_from AND elo_to` with deterministic
-    `ORDER BY elo_from ASC` tie-breaking independently for home and away teams
-    so post-match D+1 (or same-day revised) Elo updates never leak into match date D.
+    Enforces strict ``eh.elo_from < m.match_date AND m.match_date <= eh.elo_to``
+    with deterministic ``ORDER BY elo_from DESC NULLS LAST, elo_to DESC NULLS LAST``
+    tie-breaking independently for home and away teams so post-match same-day ``D``
+    or ``D+1`` Elo updates never leak into match date ``D``, while overlapping strictly
+    pre-match intervals resolve to the freshest rating available before kick-off.
     """
     if matches_df.height == 0:
         return matches_df.with_columns(
@@ -930,6 +1221,7 @@ def join_club_elo_pit(
             pl.lit(None, dtype=pl.Float64).alias("away_elo"),
             pl.lit(None, dtype=pl.Date).alias("away_elo_from"),
             pl.lit(None, dtype=pl.Date).alias("away_elo_to"),
+            pl.lit("club_elo_api", dtype=pl.Utf8).alias("elo_source"),
         )
 
     indexed = matches_df.with_row_index("_row_id")
@@ -947,10 +1239,11 @@ def join_club_elo_pit(
             LEFT JOIN elo_history eh
               ON em.club_elo_name = eh.club_elo_name
              AND m.country = eh.country
-             AND m.match_date BETWEEN eh.elo_from AND eh.elo_to
+             AND eh.elo_from < m.match_date
+             AND m.match_date <= eh.elo_to
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY m._row_id
-                ORDER BY eh.elo_from ASC NULLS LAST
+                ORDER BY eh.elo_from DESC NULLS LAST, eh.elo_to DESC NULLS LAST
             ) = 1
         ),
         away_pit AS (
@@ -966,10 +1259,11 @@ def join_club_elo_pit(
             LEFT JOIN elo_history ea
               ON em.club_elo_name = ea.club_elo_name
              AND m.country = ea.country
-             AND m.match_date BETWEEN ea.elo_from AND ea.elo_to
+             AND ea.elo_from < m.match_date
+             AND m.match_date <= ea.elo_to
             QUALIFY ROW_NUMBER() OVER (
                 PARTITION BY m._row_id
-                ORDER BY ea.elo_from ASC NULLS LAST
+                ORDER BY ea.elo_from DESC NULLS LAST, ea.elo_to DESC NULLS LAST
             ) = 1
         )
         SELECT
@@ -981,7 +1275,8 @@ def join_club_elo_pit(
             a.away_club_elo,
             a.away_elo,
             a.away_elo_from,
-            a.away_elo_to
+            a.away_elo_to,
+            'club_elo_api' AS elo_source
         FROM matches m
         LEFT JOIN home_pit h ON m._row_id = h._row_id
         LEFT JOIN away_pit a ON m._row_id = a._row_id

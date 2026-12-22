@@ -6,6 +6,7 @@ import datetime as dt
 import math
 from pathlib import Path
 
+import httpx
 import polars as pl
 import pytest
 
@@ -13,9 +14,11 @@ from t60_lab.datasets import (
     DEFAULT_SEASONS,
     LEAGUE_COHORTS,
     build_entity_resolution_map,
+    compute_pit_elo,
     decode_csv_bytes,
     entity_resolution_audit,
     join_club_elo_pit,
+    load_club_elo_for_matches,
     normalize_team_name,
     parse_club_elo_csv,
     parse_fd_date,
@@ -24,8 +27,10 @@ from t60_lab.datasets import (
     season_start_dates,
 )
 from t60_lab.kill_test import (
+    REPORT_COLUMN_LABELS,
     calibration_benchmark,
     enrich_with_devigged_probs,
+    format_report_table,
     league_vig_summary,
     line_movement_summary,
     naive_favorite_kill_test,
@@ -33,17 +38,28 @@ from t60_lab.kill_test import (
     rank_target_leagues,
 )
 from t60_lab.quant import (
+    baker_mchale_kelly_stake,
     closing_line_value,
     devig_consensus_worst_case,
     devig_multiplicative,
     devig_power,
     devig_shin,
     elo_1x2_probs,
+    elo_expected_and_update,
+    elo_mean_revert,
+    ev_quarter_line,
+    ev_whole_line,
     fractional_kelly_stake,
+    kelly_quarter_line_exact,
+    kelly_whole_line_push,
     multiclass_brier_score,
     multiclass_log_loss,
     overround,
+    settle_1x2_profit,
+    settle_asian_handicap_profit,
+    settle_totals_profit,
 )
+from t60_lab.strategies import odds_band_diagnostic, run_strategy_lab
 
 
 def _shin_textbook_probs(odds: list[float], z: float) -> list[float]:
@@ -185,6 +201,170 @@ class TestQuantPrimitives:
         p_no_draw = elo_1x2_probs(1600.0, 1500.0, home_adv=0.0, draw_scale=0.0)
         assert p_no_draw[1] == 0.0
         assert sum(p_no_draw) == pytest.approx(1.0, abs=1e-12)
+
+    def test_power_devig_extreme_and_nonconvergence_guard(self) -> None:
+        probs, k = devig_power([1.0000001, 1.0000001])
+        assert k > 1e6
+        assert sum(probs) == pytest.approx(1.0, abs=1e-6)
+        assert probs == pytest.approx([0.5, 0.5], abs=1e-6)
+
+        with pytest.raises(ValueError, match="converge"):
+            devig_power([1.0000001, 1.0000001], max_iter=1)
+
+        with pytest.raises(ValueError, match="converge"):
+            devig_shin([1.0000001, 1.0000001, 1.0000001], max_iter=1)
+
+    @pytest.mark.parametrize(
+        "bad_probs",
+        [
+            [[0.5, 0.6, 0.1]],  # sums to 1.2
+            [[-0.1, 0.6, 0.5]],  # negative
+            [[float("nan"), 0.5, 0.5]],  # NaN
+            [[float("inf"), 0.0, 0.0]],  # Inf
+        ],
+    )
+    def test_scoring_rules_validate_probability_rows(
+        self, bad_probs: list[list[float]]
+    ) -> None:
+        with pytest.raises(ValueError):
+            multiclass_brier_score(bad_probs, [0])
+        with pytest.raises(ValueError):
+            multiclass_log_loss(bad_probs, [0])
+
+    def test_settle_1x2_ah_and_totals_vectors(self) -> None:
+        assert settle_1x2_profit("H", "H", 2.15) == pytest.approx(1.15)
+        assert settle_1x2_profit("D", "H", 3.40) == pytest.approx(-1.0)
+
+        # Math Vettor Round 1 AH vectors at O=1.90
+        ah_cases = [
+            (-1.50, 2, 0, 0.90, -1.00),
+            (-1.25, 1, 0, -0.50, 0.45),
+            (-1.00, 1, 0, 0.00, 0.00),
+            (-0.75, 1, 0, 0.45, -0.50),
+            (-0.25, 1, 1, -0.50, 0.45),
+            (0.25, 1, 1, 0.45, -0.50),
+            (0.75, 0, 1, -0.50, 0.45),
+            (1.25, 0, 1, 0.45, -0.50),
+        ]
+        for home_line, fthg, ftag, exp_h, exp_a in ah_cases:
+            assert settle_asian_handicap_profit("H", home_line, fthg, ftag, 1.90) == pytest.approx(
+                exp_h, abs=1e-12
+            )
+            assert settle_asian_handicap_profit("A", home_line, fthg, ftag, 1.90) == pytest.approx(
+                exp_a, abs=1e-12
+            )
+
+        # Full AH zero-sum symmetry across 91 cases at fair odds O=2.0
+        n_cases = 0
+        for step in range(-6, 7):  # -1.50 to +1.50 in 0.25 increments (13 lines)
+            line = step * 0.25
+            for diff in range(-3, 4):  # 7 goal diffs -> 91 cases
+                fthg, ftag = (diff, 0) if diff >= 0 else (0, -diff)
+                p_h = settle_asian_handicap_profit("H", line, fthg, ftag, 2.0)
+                p_a = settle_asian_handicap_profit("A", line, fthg, ftag, 2.0)
+                assert p_h + p_a == pytest.approx(0.0, abs=1e-12)
+                n_cases += 1
+        assert n_cases == 91
+
+        # Totals vectors at O=1.90
+        assert settle_totals_profit("O", 2.25, 1, 1, 1.90) == pytest.approx(-0.50)
+        assert settle_totals_profit("U", 2.25, 1, 1, 1.90) == pytest.approx(0.45)
+        assert settle_totals_profit("O", 2.75, 2, 1, 1.90) == pytest.approx(0.45)
+        assert settle_totals_profit("U", 2.75, 2, 1, 1.90) == pytest.approx(-0.50)
+        assert settle_totals_profit("O", 2.00, 1, 1, 1.90) == pytest.approx(0.0)
+        assert settle_totals_profit("U", 2.00, 1, 1, 1.90) == pytest.approx(0.0)
+
+        with pytest.raises(ValueError, match="0.25"):
+            settle_asian_handicap_profit("H", -0.30, 1, 0, 1.90)
+
+    def test_ev_push_kelly_quarter_kelly_and_baker_mchale(self) -> None:
+        assert ev_whole_line(0.42, 0.30, 1.80) == pytest.approx(0.036, abs=1e-12)
+        assert ev_quarter_line(-0.02, 0.08) == pytest.approx(0.03, abs=1e-12)
+        assert kelly_whole_line_push(0.42, 0.30, 1.80) == pytest.approx(0.0625, abs=1e-12)
+        assert kelly_whole_line_push(0.30, 0.50, 1.80) == 0.0
+
+        f_hl = kelly_quarter_line_exact(0.44, 0.26, 0.30, 2.10, half_kind="half_loss")
+        assert f_hl == pytest.approx(0.060985, abs=1e-6)
+        f_hw = kelly_quarter_line_exact(0.35, 0.28, 0.37, 1.90, half_kind="half_win")
+        assert f_hw == pytest.approx(0.097929, abs=1e-6)
+        assert kelly_quarter_line_exact(0.20, 0.30, 0.50, 1.90, half_kind="half_loss") == 0.0
+
+        # Baker-McHale: p=0.55, O=2.00, sigma_p=0.05 -> f_K=0.10, c_BM=0.50, f_BM=0.05
+        assert baker_mchale_kelly_stake(0.55, 2.00, 0.05, max_nav_cap=0.10) == pytest.approx(
+            0.05, abs=1e-12
+        )
+        assert baker_mchale_kelly_stake(0.55, 2.00, 0.05, max_nav_cap=0.02) == pytest.approx(
+            0.02, abs=1e-12
+        )
+        assert baker_mchale_kelly_stake(0.45, 2.00, 0.05) == 0.0
+
+    def test_elo_update_vectors_and_mean_reversion(self) -> None:
+        _, _, d_31_wfe = elo_expected_and_update(
+            1600.0, 1500.0, 3, 1, home_adv=65.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="wfe",
+        )
+        assert d_31_wfe == pytest.approx(8.3677, abs=1e-4)
+
+        _, _, d_31_538 = elo_expected_and_update(
+            1600.0, 1500.0, 3, 1, home_adv=65.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="fivethirtyeight",
+        )
+        assert d_31_538 == pytest.approx(5.7010, abs=1e-4)
+
+        _, _, d_11 = elo_expected_and_update(
+            1600.0, 1500.0, 1, 1, home_adv=65.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="wfe",
+        )
+        assert d_11 == pytest.approx(-4.4216, abs=1e-4)
+
+        _, _, d_02_wfe = elo_expected_and_update(
+            1600.0, 1500.0, 0, 2, home_adv=65.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="wfe",
+        )
+        assert d_02_wfe == pytest.approx(-21.6323, abs=1e-4)
+
+        _, _, d_02_538 = elo_expected_and_update(
+            1600.0, 1500.0, 0, 2, home_adv=65.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="fivethirtyeight",
+        )
+        assert d_02_538 == pytest.approx(-17.1283, abs=1e-4)
+
+        assert elo_mean_revert(1800.0, target=1500.0, rho=0.25) == pytest.approx(1725.0, abs=1e-12)
+
+    def test_round2_guards_bool_goals_bool_class_and_elo_overflow(self) -> None:
+        # Reject bool class index in scoring rules
+        probs = [[0.7, 0.2, 0.1]]
+        for bad_actual in (True, False, 0.5):
+            with pytest.raises(ValueError, match="bool|int"):
+                multiclass_brier_score(probs, [bad_actual])  # type: ignore[list-item]
+            with pytest.raises(ValueError, match="bool|int"):
+                multiclass_log_loss(probs, [bad_actual])  # type: ignore[list-item]
+
+        # Reject bool and negative goals in settlement helpers
+        for bad_g in (True, False, -1, 1.5):
+            with pytest.raises(ValueError):
+                settle_asian_handicap_profit("H", -0.5, bad_g, 0, 1.90)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                settle_asian_handicap_profit("H", -0.5, 0, bad_g, 1.90)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                settle_totals_profit("O", 2.5, bad_g, 0, 1.90)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                settle_totals_profit("O", 2.5, 0, bad_g, 1.90)  # type: ignore[arg-type]
+
+        # Extreme negative & positive Elo diff must not raise OverflowError in standard mode
+        nh, na, d_neg = elo_expected_and_update(
+            0.0, 200_000.0, 1, 0, home_adv=0.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="none",
+        )
+        assert math.isfinite(nh) and math.isfinite(na)
+        assert d_neg == pytest.approx(20.0, abs=1e-12)
+
+        nh2, na2, d_pos = elo_expected_and_update(
+            200_000.0, 0.0, 0, 1, home_adv=0.0, k_factor=20.0,
+            expected_mode="standard", gd_mode="none",
+        )
+        assert math.isfinite(nh2) and math.isfinite(na2)
+        assert d_pos == pytest.approx(-20.0, abs=1e-12)
 
 
 class TestDatasetsAndPITJoin:
@@ -355,6 +535,195 @@ class TestDatasetsAndPITJoin:
         assert joined["away_elo"][0] == pytest.approx(1950.0)
         assert joined["away_elo_from"][0] == dt.date(2024, 8, 1)
 
+        # Strict eh.elo_from < match_date prevents same-day-only row from leaking
+        only_same_day = parse_club_elo_csv(
+            "Rank,Club,Country,Level,Elo,From,To\n"
+            "1,Forest,ENG,1,1700.0,2024-08-10,2024-08-20\n"
+        )
+        joined_strict = join_club_elo_pit(matches, only_same_day, entity_map)
+        assert joined_strict["home_elo"][0] is None
+
+        # Overlapping strictly pre-match intervals must pick the FRESHEST (DESC), not oldest stale
+        overlap_pre = parse_club_elo_csv(
+            "Rank,Club,Country,Level,Elo,From,To\n"
+            "1,Forest,ENG,1,1600.0,2024-08-01,2024-08-10\n"
+            "1,Forest,ENG,1,1625.0,2024-08-05,2024-08-10\n"
+            "1,Forest,ENG,1,1690.0,2024-08-10,2024-08-20\n"
+            "2,Man City,ENG,1,1950.0,2024-08-01,2024-08-10\n"
+        )
+        joined_fresh = join_club_elo_pit(matches, overlap_pre, entity_map)
+        assert joined_fresh["home_elo"][0] == pytest.approx(1625.0)
+        assert joined_fresh["home_elo_from"][0] == dt.date(2024, 8, 5)
+
+    def test_compute_pit_elo_zero_lookahead_and_warmup(self) -> None:
+        warmup = pl.DataFrame(
+            {
+                "season": ["2021"], "div": ["E0"], "cohort": ["top_5"], "country": ["ENG"],
+                "league_name": ["Premier League"], "match_date": [dt.date(2021, 5, 1)],
+                "kickoff_time": ["15:00"], "home_team": ["Alpha"], "away_team": ["Beta"],
+                "fthg": [3], "ftag": [0], "ftr": ["H"],
+            }
+        )
+        target_a = pl.DataFrame(
+            {
+                "season": ["2122", "2122"],
+                "div": ["E0", "E0"],
+                "cohort": ["top_5", "top_5"],
+                "country": ["ENG", "ENG"],
+                "league_name": ["Premier League", "Premier League"],
+                "match_date": [dt.date(2021, 8, 15), dt.date(2021, 8, 22)],
+                "kickoff_time": ["15:00", "15:00"],
+                "home_team": ["Alpha", "Beta"],
+                "away_team": ["Beta", "Alpha"],
+                "fthg": [1, 0],
+                "ftag": [1, 4],
+                "ftr": ["D", "A"],
+            }
+        )
+        # Mutate the LATER match score drastically — earlier match's pre-match Elo MUST be identical
+        target_b = target_a.with_columns(
+            pl.when(pl.col("match_date") == dt.date(2021, 8, 22))
+            .then(pl.lit(9))
+            .otherwise(pl.col("fthg"))
+            .alias("fthg")
+        )
+        pit_a, hist_a, map_a = compute_pit_elo(target_a, warmup_matches_df=warmup)
+        pit_b, _, _ = compute_pit_elo(target_b, warmup_matches_df=warmup)
+        assert pit_a["elo_source"].to_list() == ["built_in_pit_elo", "built_in_pit_elo"]
+        assert pit_a["home_elo"][0] == pytest.approx(pit_b["home_elo"][0], abs=1e-12)
+        assert pit_a["away_elo"][0] == pytest.approx(pit_b["away_elo"][0], abs=1e-12)
+        # Warmup ran + mean reversion applied -> Alpha starts 2122 above Beta
+        assert pit_a["home_elo"][0] > pit_a["away_elo"][0]
+        assert hist_a.height > 0
+        assert map_a.filter(~pl.col("matched")).height == 0
+
+        # Strict interval invariant: home_elo_from < match_date <= home_elo_to
+        assert (pit_a["home_elo_from"] < pit_a["match_date"]).all()
+        assert (pit_a["match_date"] <= pit_a["home_elo_to"]).all()
+
+        # Overlapping warmup raises ValueError to block look-ahead
+        with pytest.raises(ValueError, match="look-ahead"):
+            compute_pit_elo(
+                target_a,
+                warmup_matches_df=warmup.with_columns(
+                    pl.lit(dt.date(2021, 8, 15)).alias("match_date")
+                ),
+            )
+
+    def test_compute_pit_elo_promotion_reversion_anchor_and_unplayed_last_date(self) -> None:
+        # Team "Promoted" plays in E1 (base 1400) in 2324, then is promoted to E0 (base 1600)
+        # in 2425. Season reversion MUST anchor to E1 (1400), NOT E0 (1600).
+        matches = pl.DataFrame(
+            {
+                "season": ["2324", "2425", "2425"],
+                "div": ["E1", "E0", "E0"],
+                "cohort": ["secondary_5", "top_5", "top_5"],
+                "country": ["ENG", "ENG", "ENG"],
+                "league_name": ["EFL Championship", "Premier League", "Premier League"],
+                "match_date": [dt.date(2024, 5, 1), dt.date(2024, 8, 10), dt.date(2024, 8, 17)],
+                "kickoff_time": ["15:00", "15:00", "15:00"],
+                "home_team": ["Promoted", "Promoted", "Giant"],
+                "away_team": ["ChampPeer", "Giant", "Promoted"],
+                "fthg": [1, None, 2],
+                "ftag": [1, None, 0],
+                "ftr": ["D", None, "H"],
+            }
+        )
+        base_map = {"E0": 1600.0, "E1": 1400.0}
+        pit_df, _, _ = compute_pit_elo(
+            matches,
+            league_base_elos=base_map,
+            home_adv=0.0,
+            k_factor=20.0,
+            season_reversion=0.25,
+        )
+        # After a draw between two equal E1 teams (1400 vs 1400, hfa=0), rating stays 1400.0.
+        # Anchoring reversion to prev_div (E1=1400) yields 1400.0 (NO +50 windfall to 1450.0).
+        assert pit_df["home_elo"][1] == pytest.approx(1400.0, abs=1e-12)
+        # Unplayed fixture on 2024-08-10 must NOT advance last_date from 2024-05-01.
+        assert pit_df["away_elo_from"][2] == dt.date(2024, 5, 1)
+        # Once Giant plays in E0 on 2024-08-10 (unplayed), its last_date is also NOT advanced.
+        assert pit_df["home_elo_from"][2] == dt.date(2024, 8, 16)
+
+        # Symmetric relegation case: E0 (1600) -> E1 (1400) MUST anchor to E0 (1600), no -50 drop.
+        rel_matches = pl.DataFrame(
+            {
+                "season": ["2324", "2425"],
+                "div": ["E0", "E1"],
+                "cohort": ["top_5", "secondary_5"],
+                "country": ["ENG", "ENG"],
+                "league_name": ["Premier League", "EFL Championship"],
+                "match_date": [dt.date(2024, 5, 1), dt.date(2024, 8, 10)],
+                "kickoff_time": ["15:00", "15:00"],
+                "home_team": ["Relegated", "ChampPeer"],
+                "away_team": ["PLPeer", "Relegated"],
+                "fthg": [1, 1],
+                "ftag": [1, 1],
+                "ftr": ["D", "D"],
+            }
+        )
+        pit_rel, _, _ = compute_pit_elo(
+            rel_matches,
+            league_base_elos=base_map,
+            home_adv=0.0,
+            k_factor=20.0,
+            season_reversion=0.25,
+        )
+        assert pit_rel["away_elo"][1] == pytest.approx(1600.0, abs=1e-12)
+
+        # Multi-season double promotion (E2=1200 -> E1=1400 -> E0=1600) anchors each step to
+        # the previous season's division target (with k=0 so only reversion moves the rating).
+        double_promo = pl.DataFrame(
+            {
+                "season": ["2324", "2425", "2526"],
+                "div": ["E2", "E1", "E0"],
+                "cohort": ["secondary_5", "secondary_5", "top_5"],
+                "country": ["ENG", "ENG", "ENG"],
+                "league_name": ["League One", "EFL Championship", "Premier League"],
+                "match_date": [dt.date(2024, 5, 1), dt.date(2024, 8, 10), dt.date(2025, 8, 10)],
+                "kickoff_time": ["15:00", "15:00", "15:00"],
+                "home_team": ["Riser", "Riser", "Riser"],
+                "away_team": ["P2", "P1", "P0"],
+                "fthg": [1, 1, 1],
+                "ftag": [1, 1, 1],
+                "ftr": ["D", "D", "D"],
+            }
+        )
+        pit_dp, _, _ = compute_pit_elo(
+            double_promo,
+            league_base_elos={"E0": 1600.0, "E1": 1400.0, "E2": 1200.0},
+            home_adv=0.0,
+            k_factor=0.0,
+            season_reversion=0.25,
+        )
+        # 2324: 1200; 2425: revert(1200->E2=1200)=1200; 2526: revert(1200->E1=1400)=1250
+        assert pit_dp["home_elo"].to_list() == pytest.approx([1200.0, 1200.0, 1250.0], abs=1e-12)
+
+    def test_load_club_elo_fail_fast_abort(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = 0
+
+        def _failing_get(self: httpx.Client, url: str, **kwargs: object) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            raise httpx.ConnectTimeout("simulated timeout")
+
+        monkeypatch.setattr(httpx.Client, "get", _failing_get)
+        matches = pl.DataFrame(
+            {
+                "cohort": ["top_5"], "div": ["E0"], "country": ["ENG"],
+                "home_team": ["Arsenal"], "away_team": ["Chelsea"],
+            }
+        )
+        hist, emap = load_club_elo_for_matches(
+            matches, cache_dir=tmp_path, seasons=("2122", "2223", "2324", "2425", "2526"),
+            timeout=1.0, max_consecutive_failures=2,
+        )
+        assert calls == 2
+        assert hist.height == 0
+        assert emap.filter(pl.col("matched")).height == 0
+
 
 class TestKillTestAnalytics:
     @pytest.fixture()
@@ -478,3 +847,138 @@ class TestKillTestAnalytics:
         }
         losses = bench["log_loss"].to_list()
         assert losses == sorted(losses)
+
+    def test_nan_elo_guard_common_support_and_labels(
+        self, synthetic_enriched: pl.DataFrame
+    ) -> None:
+        # Polars NaN in home_elo must become null elo_p_h instead of raising ValueError
+        with_nan = synthetic_enriched.with_columns(
+            pl.when(pl.col("home_team") == "Arsenal")
+            .then(pl.lit(float("nan")))
+            .otherwise(pl.col("home_elo"))
+            .alias("home_elo"),
+            pl.lit("built_in_pit_elo").alias("elo_source"),
+        ).drop(["elo_p_h", "elo_p_d", "elo_p_a"])
+        # Re-enrich from scratch on raw columns
+        raw_cols = [
+            c
+            for c in with_nan.columns
+            if not c.startswith(("pin_", "b365_open_vig", "b365_close_vig"))
+        ]
+        re_enriched = enrich_with_devigged_probs(with_nan.select(raw_cols))
+        assert re_enriched.filter(pl.col("home_team") == "Arsenal")["elo_p_h"][0] is None
+
+        bench = calibration_benchmark(re_enriched)
+        assert "built_in_pit_elo_1x2" in bench["model"].to_list()
+        # Common-support intersection: every model scored on the exact same 4 non-NaN matches
+        assert bench["n_matches"].to_list() == [4, 4, 4, 4]
+
+        # All report labels unique & format_report_table preserves input
+        assert len(REPORT_COLUMN_LABELS) == len(set(REPORT_COLUMN_LABELS.values()))
+        # Round 2 label unit clarity checks
+        assert "Share of Matches" in REPORT_COLUMN_LABELS["match_steam_gt_3pct"]
+        assert "Share of Matches" in REPORT_COLUMN_LABELS["match_steam_gt_5pct"]
+        assert "Probability Move" in REPORT_COLUMN_LABELS["mean_abs_move"]
+        assert "Probability Move" in REPORT_COLUMN_LABELS["max_outcome_abs_move_mean"]
+        assert "Probability Move" in REPORT_COLUMN_LABELS["mean_abs_move_pct"]
+        assert "(pp)" in REPORT_COLUMN_LABELS["mean_abs_move_pct"]
+        assert "(pp)" not in REPORT_COLUMN_LABELS["mean_abs_move"]
+        assert "Heuristic" in REPORT_COLUMN_LABELS["move_to_vig_ratio"]
+        formatted = format_report_table(bench)
+        assert "Probability Model" in formatted.columns
+        assert "model" in bench.columns
+
+    def test_rank_target_leagues_same_market_columns(
+        self, synthetic_enriched: pl.DataFrame
+    ) -> None:
+        vig = league_vig_summary(synthetic_enriched)
+        move = line_movement_summary(synthetic_enriched)
+        ranking = rank_target_leagues(vig, move)
+        assert "move_to_vig_ratio" in ranking.columns
+        assert "oracle_early_clv_upper_bound" in ranking.columns
+        assert "headroom_minus_vig" not in ranking.columns
+        # vig_hurdle matches same-market 1X2 close margin (not AH)
+        assert ranking["vig_hurdle"].to_list() == pytest.approx(
+            ranking["pin_1x2_close_vig_mean"].to_list(), abs=1e-12
+        )
+
+    def test_strategy_lab_zero_lookahead_and_odds_bands(
+        self, synthetic_enriched: pl.DataFrame
+    ) -> None:
+        full_df = synthetic_enriched.with_columns(
+            pl.lit(2).alias("fthg"),
+            pl.lit(1).alias("ftag"),
+            pl.lit(-0.75).alias("ahh"),
+            (pl.col("psh") * 1.03).alias("maxh"),
+            (pl.col("psd") * 1.03).alias("maxd"),
+            (pl.col("psa") * 1.03).alias("maxa"),
+        )
+        scorecard_a = run_strategy_lab(full_df)
+        assert scorecard_a.height > 0
+        expected_ids = {
+            "A1_naive_favorite",
+            "A2_value_favorite",
+            "A3_ah_favorite",
+            "A4_favorite_elo_gap",
+            "B1_market_outlier_proxy",
+            "B2_soft_lag_b365",
+            "B4_flb_fav_lt_1_5",
+            "B4_flb_longshot_ge_5_0",
+            "C1_filtered_home_underdog",
+            "C2_filtered_draw",
+            "D1_pit_elo_value",
+            "E4_hybrid_best_of_both",
+            "E4_hybrid_kelly_020x",
+        }
+        assert set(scorecard_a["strategy_id"].to_list()) == expected_ids
+
+        # Flip closing odds dramatically — selection count & flat ROI MUST NOT change
+        flipped = full_df.with_columns(
+            (1.0 - pl.col("pin_close_shin_h")).alias("pin_close_shin_h"),
+            (1.0 - pl.col("pin_close_shin_a")).alias("pin_close_shin_a"),
+        )
+        scorecard_b = run_strategy_lab(flipped)
+        a_all = scorecard_a.filter(pl.col("split") == "ALL").sort("strategy_id")
+        b_all = scorecard_b.filter(pl.col("split") == "ALL").sort("strategy_id")
+        assert a_all["n_bets"].to_list() == b_all["n_bets"].to_list()
+        assert a_all["total_units"].to_list() == pytest.approx(
+            b_all["total_units"].to_list(), abs=1e-12
+        )
+
+        # AH favorite omits 1X2 CLV
+        ah_row = a_all.filter(pl.col("strategy_id") == "A3_ah_favorite").to_dicts()[0]
+        assert ah_row["n_bets"] == 5
+        assert ah_row["mean_clv_vs_close_shin"] is None
+
+        bands = odds_band_diagnostic(full_df)
+        assert bands.height > 0
+        assert "ALL" in bands["split"].to_list()
+
+        # Empty DataFrame handled cleanly
+        empty_sc = run_strategy_lab(full_df.head(0))
+        assert empty_sc.height == 0
+        assert odds_band_diagnostic(full_df.head(0)).height == 0
+
+        # NaN, negative, and non-integer Float64 scores are safely skipped (no crash/truncation)
+        bad_scores_df = full_df.head(3).with_columns(
+            pl.Series("fthg", [float("nan"), 1.5, -1.0], dtype=pl.Float64),
+            pl.Series("ftag", [0.0, 0.0, 0.0], dtype=pl.Float64),
+        )
+        bad_sc = run_strategy_lab(bad_scores_df)
+        bad_ah = bad_sc.filter(
+            (pl.col("strategy_id") == "A3_ah_favorite") & (pl.col("split") == "ALL")
+        ).to_dicts()[0]
+        assert bad_ah["n_bets"] == 0
+
+        # Invalid kelly_bankroll_units raises ValueError
+        with pytest.raises(ValueError, match="kelly_bankroll_units"):
+            run_strategy_lab(full_df, kelly_bankroll_units=0.0)
+
+        # E4_hybrid_kelly_020x caveat documents unweighted averages & independent binary Kelly
+        kelly_caveat = scorecard_a.filter(
+            (pl.col("strategy_id") == "E4_hybrid_kelly_020x") & (pl.col("split") == "ALL")
+        )["data_caveat"][0]
+        assert "unweighted" in kelly_caveat
+        assert "mean_clv_vs_close_shin" in kelly_caveat
+        assert "mean_odds" in kelly_caveat
+        assert "independent binary Kelly" in kelly_caveat

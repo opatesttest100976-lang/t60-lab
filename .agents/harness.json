@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "project_name": "t60-lab",
+  "enabled": true,
+  "stack": [
+    "python"
+  ],
+  "token_budget": {
+    "core_startup_max_tokens": 3000,
+    "hard_cap_tokens": 4500,
+    "scoped_rule_max_tokens": 5000,
+    "bytes_per_token": 3.5,
+    "enforce_trigger_scoping": true
+  },
+  "git_policy": {
+    "require_test_pairing": true,
+    "max_commit_lines": 400,
+    "commit_subject_regex": "",
+    "max_subject_length": 72,
+    "block_force_push_branches": [
+      "main",
+      "master"
+    ]
+  },
+  "guards": {
+    "enable_pre_tool_guard": true,
+    "readme_max_bytes": 20480,
+    "protected_files": [
+      "AGENTS.md",
+      ".agents/harness.json",
+      ".agents/rules/PROJECT_RULES.md"
+    ]
+  },
+  "verification_loop": {
+    "enabled": true,
+    "max_stop_retries": 3,
+    "timeout_seconds": 45,
+    "test_commands": [
+      "uv run pytest -q"
+    ],
+    "lint_commands": [
+      "uv run ruff check ."
+    ],
+    "format_commands": []
+  },
+  "drift": {
+    "mode": "advisory",
+    "design_dir": "docs/designs",
+    "plan_dir": "docs/plans"
+  }
+}

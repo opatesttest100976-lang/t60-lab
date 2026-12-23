@@ -1,0 +1,79 @@
+# Move #2 default A/B shadow experiment manifest (Record-Once, Replay-Many)
+# Safety boundary: research & immutable paper-trading ledger ONLY (zero live execution).
+
+experiment_id = "move2_default_ab"
+description = "Compare Path A winning price-shopping strategies, cloneOf deduplication, and devig models."
+decision_as_of_utc = "2026-10-18T14:00:00Z"
+
+[[variants]]
+variant_id = "b1a_fav_dedup_worstcase"
+provider = "mock"
+lineup_provider = "null"
+strategy = "b1a_fav_price_shop"
+model = "pinnacle_shin_worst_case"
+sharp_book_slug = "pinnacle+30"
+odds_cap = 2.00
+min_edge = 0.0
+max_pin_ratio = 1.25
+dedupe_clones = true
+exclude_suspended = true
+kelly_fraction = 0.20
+max_nav_cap = 0.02
+
+[[variants]]
+variant_id = "b1a_fav_with_clones_control"
+provider = "mock"
+lineup_provider = "null"
+strategy = "b1a_fav_price_shop"
+model = "pinnacle_shin_worst_case"
+sharp_book_slug = "pinnacle+30"
+odds_cap = 2.00
+min_edge = 0.0
+max_pin_ratio = 1.25
+dedupe_clones = false
+exclude_suspended = true
+kelly_fraction = 0.20
+max_nav_cap = 0.02
+
+[[variants]]
+variant_id = "b1c_ah_dedup_worstcase"
+provider = "mock"
+lineup_provider = "null"
+strategy = "b1c_ah_price_shop"
+model = "pinnacle_shin_worst_case"
+sharp_book_slug = "pinnacle+30"
+min_edge = 0.0
+max_pin_ratio = 1.25
+dedupe_clones = true
+exclude_suspended = true
+kelly_fraction = 0.20
+max_nav_cap = 0.02
+
+[[variants]]
+variant_id = "b1d_ou25_dedup_worstcase"
+provider = "mock"
+lineup_provider = "null"
+strategy = "b1d_ou25_price_shop"
+model = "pinnacle_shin_worst_case"
+sharp_book_slug = "pinnacle+30"
+min_edge = 0.0
+max_pin_ratio = 1.25
+dedupe_clones = true
+exclude_suspended = true
+kelly_fraction = 0.20
+max_nav_cap = 0.02
+
+[[variants]]
+variant_id = "e5_hybrid_mid_dedup_shin"
+provider = "mock"
+lineup_provider = "null"
+strategy = "e5_hybrid_price_shop"
+model = "pinnacle_shin"
+sharp_book_slug = "pinnacle+30"
+odds_cap = 3.00
+min_edge = 0.01
+max_pin_ratio = 1.25
+dedupe_clones = true
+exclude_suspended = true
+kelly_fraction = 0.20
+max_nav_cap = 0.02

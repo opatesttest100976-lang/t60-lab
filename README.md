@@ -75,14 +75,36 @@ uv run ruff check .
 uv run hb check .
 ```
 
-### Windows Sleep & Task Scheduler Notes (Move #2 `T-60m` Recorder)
+### Move #2 Quickstart — Modular Recorder & A/B Shadow Lab
 
-When running the future Move #2 snapshot recorder locally on Windows:
-- **Prevent missed matchday polls due to sleep:** In *Settings → System → Power & battery*, set *Sleep* to **Never** while plugged in (or run `powercfg /change standby-timeout-ac 0` in an elevated PowerShell).
-- **Use Windows Task Scheduler** instead of a fragile background terminal:
-  - Enable **Wake the computer to run this task** (*Conditions* tab) and **Run task as soon as possible after a scheduled start is missed** (*Settings* tab).
-  - Point the action to your repo's `.venv\Scripts\python.exe` with `Start in` set to your `t60-lab` folder so relative `Path("data")` paths resolve predictably.
-- **Google Drive for Desktop:** If syncing Colab Parquet artifacts, point `DATA_DIR` to your mirrored Drive path (e.g., `G:\My Drive\t60-lab\data`).
+Copy `.env.example` to `.env` (never commit real API keys!) and point `T60_DATA_DIR` to your local folder or mirrored Google Drive path (e.g., `G:\My Drive\t60-lab\data`).
+
+```bash
+# 1. Zero-key offline dry run (records Bronze .jsonl.gz + Silver Parquet + PollManifest)
+uv run python -m t60_lab.cli record --mode mock --data-dir data
+
+# 2. Replay canonical Silver snapshots across A/B variants (Record-Once, Replay-Many)
+uv run python -m t60_lab.cli ab-test --config config/experiments/move2_default.toml \
+  --silver-dir data/silver --use-mock-outcomes
+
+# 3. Inspect manifests, Bronze/Silver inventory, and cached quota
+uv run python -m t60_lab.cli status --data-dir data
+
+# 4. Live bootstrap (<10 OddsPapi credits: account, bookmakers, tournaments, markets)
+uv run python -m t60_lab.cli probe --data-dir data
+```
+
+Components are swappable via string keys in `src/t60_lab/registry.py` (`mock`, `oddspapi_historical`, `oddspapi_live`; `null`, `mock_lineup`, `api_football`; `pinnacle_shin_worst_case`, `pinnacle_shin`, `pinnacle_power`, `pinnacle_multiplicative`; `b1a_fav_price_shop`, `b1b_mid_price_shop`, `b1c_ah_price_shop`, `b1d_ou25_price_shop`, `e5_hybrid_price_shop`). See [`docs/designs/0001-move2-modular-recorder-ab-lab.md`](docs/designs/0001-move2-modular-recorder-ab-lab.md).
+
+### Windows Sleep & Task Scheduler Notes (Move #2 Recorder)
+
+- **Prevent missed matchday polls due to sleep:** Run `powercfg /change standby-timeout-ac 0` in an elevated PowerShell (or set *Sleep* to **Never** on AC power).
+- **Preview & register Task Scheduler safely:**
+  ```powershell
+  .\scripts\windows\register_tasks.ps1 -Mode hybrid -DataDir "G:\My Drive\t60-lab\data" -ShowPowerTip -WhatIf
+  ```
+- **Manual run helper:** `.\scripts\windows\run_recorder.ps1 -Mode mock -DataDir "G:\My Drive\t60-lab\data"`.
+- **Google Drive for Desktop:** Silver Parquet and JSON manifests write via same-directory temp files + `os.replace`, preventing Drive from syncing half-written artifacts.
 
 ---
 

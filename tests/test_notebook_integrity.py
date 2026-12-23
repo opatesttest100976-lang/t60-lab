@@ -83,7 +83,10 @@ def test_notebook_colab_badge_and_bootstrap_controls() -> None:
     assert "/content/drive/MyDrive/t60-lab/data" in bootstrap
     assert "HAS_LOCAL_PACKAGE" in bootstrap
     assert bootstrap.count("compute_pit_elo") >= 2
+    assert bootstrap.count("compute_pit_dc_shots_probs") >= 2
     assert bootstrap.count("run_strategy_lab") >= 2
+    assert bootstrap.count("c2_draw_league_diagnostic") >= 2
+    assert bootstrap.count("shot_stats_coverage_audit") >= 2
     assert bootstrap.count("format_report_table") >= 2
     assert bootstrap.count("settle_asian_handicap_profit") >= 2
 
@@ -211,6 +214,7 @@ def test_standalone_fallback_executes_without_t60_lab_package() -> None:
     for cell_id in (
         "fallback-quant",
         "fallback-datasets",
+        "fallback-models",
         "fallback-kill-test",
         "fallback-strategies",
     ):
@@ -222,6 +226,7 @@ def test_standalone_fallback_executes_without_t60_lab_package() -> None:
         "load_football_data_cohort",
         "load_club_elo_for_matches",
         "compute_pit_elo",
+        "compute_pit_dc_shots_probs",
         "join_club_elo_pit",
         "enrich_with_devigged_probs",
         "league_vig_summary",
@@ -234,6 +239,13 @@ def test_standalone_fallback_executes_without_t60_lab_package() -> None:
         "REPORT_COLUMN_LABELS",
         "run_strategy_lab",
         "odds_band_diagnostic",
+        "c2_draw_league_diagnostic",
+        "shot_stats_coverage_audit",
+        "dixon_coles_score_matrix",
+        "score_matrix_1x2_probs",
+        "score_matrix_ah_ev",
+        "score_matrix_ou_ev",
+        "score_matrix_ou_probs",
         "settle_asian_handicap_profit",
         "settle_totals_profit",
         "kelly_whole_line_push",
@@ -293,6 +305,7 @@ def test_standalone_notebook_end_to_end_blocked_import(
     for cell_id in (
         "fallback-quant",
         "fallback-datasets",
+        "fallback-models",
         "fallback-kill-test",
         "fallback-strategies",
     ):
@@ -320,6 +333,8 @@ def test_standalone_notebook_end_to_end_blocked_import(
     assert ns["overall_match_rate"] == pytest.approx(100.0)
     assert (tmp_path / "data" / "processed" / "strategy_scorecard.parquet").is_file()
     assert (tmp_path / "data" / "processed" / "odds_band_diagnostic.parquet").is_file()
+    assert (tmp_path / "data" / "processed" / "shot_stats_coverage.parquet").is_file()
+    assert (tmp_path / "data" / "processed" / "c2_draw_by_league.parquet").is_file()
     report_path = tmp_path / "data" / "processed" / "phase0_run_report.json"
     assert report_path.is_file()
     report = _json.loads(report_path.read_text(encoding="utf-8"))
@@ -328,8 +343,24 @@ def test_standalone_notebook_end_to_end_blocked_import(
     assert report["entity_resolution_overall_pct"] == pytest.approx(100.0)
     assert "report_column_labels" in report
     assert "strategy_scorecard" in report["tables"]
+    assert "shot_stats_coverage" in report["tables"]
+    assert "c2_draw_by_league" in report["tables"]
     assert "canonical_rows" in report["tables"]["strategy_scorecard"]
     assert "descriptive_rows" in report["tables"]["strategy_scorecard"]
+    strat_ids = {
+        r["strategy_id"] for r in report["tables"]["strategy_scorecard"]["canonical_rows"]
+    }
+    assert {
+        "B1a_outlier_fav_lt_2_0",
+        "B1b_outlier_mid_lt_3_0",
+        "B1c_outlier_ah_max",
+        "B1d_outlier_ou25_max",
+        "B2a_soft_lag_b365_lt_3_0",
+        "D2_dc_shots_1x2",
+        "D3_dc_shots_ah",
+        "D4_dc_shots_ou25",
+        "E5_hybrid_dc_price_shop",
+    } <= strat_ids
     ah_rows = [
         r
         for r in report["tables"]["strategy_scorecard"]["canonical_rows"]
@@ -350,6 +381,7 @@ def test_inline_fallback_exact_verbatim_parity_with_src() -> None:
     pairs = (
         ("fallback-quant", REPO_ROOT / "src" / "t60_lab" / "quant.py"),
         ("fallback-datasets", REPO_ROOT / "src" / "t60_lab" / "datasets.py"),
+        ("fallback-models", REPO_ROOT / "src" / "t60_lab" / "models.py"),
         ("fallback-kill-test", REPO_ROOT / "src" / "t60_lab" / "kill_test.py"),
         ("fallback-strategies", REPO_ROOT / "src" / "t60_lab" / "strategies.py"),
     )
@@ -480,6 +512,8 @@ def test_sec2_guards_and_sec6_strict_json_allow_nan_false(tmp_path: Path) -> Non
         "ranking_df": empty_df,
         "strategy_scorecard_df": empty_df,
         "odds_bands_df": empty_df,
+        "shot_coverage_df": empty_df,
+        "c2_draw_by_league_df": empty_df,
     }
     exec(compile(sec6_src, "sec6-export-json", "exec"), ns)
     raw_json = (tmp_path / "phase0_run_report.json").read_text(encoding="utf-8")

@@ -667,3 +667,137 @@ def elo_expected_and_update(
 
     delta_home = k_val * mult * (score_home - expected_home)
     return r_h + delta_home, r_a - delta_home, delta_home
+
+
+def _poisson_pmfs(lam: float, max_goals: int) -> list[float]:
+    pmfs: list[float] = [math.exp(-lam)]
+    for k in range(1, max_goals + 1):
+        pmfs.append(pmfs[-1] * lam / k)
+    return pmfs
+
+
+def dixon_coles_score_matrix(
+    lam_home: float,
+    lam_away: float,
+    rho: float = -0.05,
+    max_goals: int = 10,
+) -> list[list[float]]:
+    """Build a normalized Dixon-Coles (1997) bivariate score-probability matrix.
+
+    Cell ``matrix[x][y]`` is ``P(home_goals = x, away_goals = y)`` for
+    ``0 <= x, y <= max_goals``. Clamps ``rho`` inside the strict positivity
+    interval for low-score adjustments ``tau(0,0), tau(0,1), tau(1,0), tau(1,1)``.
+    """
+    if isinstance(lam_home, bool) or isinstance(lam_away, bool) or isinstance(rho, bool):
+        raise ValueError("Dixon-Coles parameters must be numeric, not bool")
+    if isinstance(max_goals, bool) or not isinstance(max_goals, int) or max_goals < 4:
+        raise ValueError(f"max_goals must be an integer >= 4, got {max_goals!r}")
+
+    lh = float(lam_home)
+    la = float(lam_away)
+    rho_val = float(rho)
+    if not (math.isfinite(lh) and math.isfinite(la) and math.isfinite(rho_val)):
+        raise ValueError("Dixon-Coles parameters must be finite")
+    if lh <= 0.0 or la <= 0.0:
+        raise ValueError(f"Expected goal rates must be > 0, got ({lam_home!r}, {lam_away!r})")
+
+    rho_lo = max(-1.0 / lh, -1.0 / la) * 0.99
+    rho_hi = min(1.0 / (lh * la), 1.0) * 0.99
+    rho_safe = min(max(rho_val, rho_lo), rho_hi)
+
+    px = _poisson_pmfs(lh, max_goals)
+    py = _poisson_pmfs(la, max_goals)
+
+    matrix: list[list[float]] = []
+    total = 0.0
+    for x in range(max_goals + 1):
+        row: list[float] = []
+        for y in range(max_goals + 1):
+            p = px[x] * py[y]
+            if x == 0 and y == 0:
+                p *= 1.0 - lh * la * rho_safe
+            elif x == 0 and y == 1:
+                p *= 1.0 + lh * rho_safe
+            elif x == 1 and y == 0:
+                p *= 1.0 + la * rho_safe
+            elif x == 1 and y == 1:
+                p *= 1.0 - rho_safe
+            row.append(p)
+            total += p
+        matrix.append(row)
+
+    if total <= 0.0 or not math.isfinite(total):
+        raise ValueError("Dixon-Coles matrix normalization failed")
+    return [[p / total for p in row] for row in matrix]
+
+
+def score_matrix_1x2_probs(matrix: Sequence[Sequence[float]]) -> list[float]:
+    """Collapse a score-probability matrix into ``[p_home, p_draw, p_away]``."""
+    p_h = 0.0
+    p_d = 0.0
+    p_a = 0.0
+    for x, row in enumerate(matrix):
+        for y, p in enumerate(row):
+            if x > y:
+                p_h += float(p)
+            elif x == y:
+                p_d += float(p)
+            else:
+                p_a += float(p)
+    return [p_h, p_d, p_a]
+
+
+def score_matrix_ou_probs(
+    matrix: Sequence[Sequence[float]],
+    line: float = 2.5,
+) -> tuple[float, float, float]:
+    """Collapse a score matrix into ``(p_over, p_push, p_under)`` for a whole/half line."""
+    line_val = float(line)
+    if not math.isfinite(line_val):
+        raise ValueError(f"line must be finite, got {line!r}")
+    p_over = 0.0
+    p_push = 0.0
+    p_under = 0.0
+    for x, row in enumerate(matrix):
+        for y, p in enumerate(row):
+            tot = x + y
+            if tot > line_val:
+                p_over += float(p)
+            elif tot == line_val:
+                p_push += float(p)
+            else:
+                p_under += float(p)
+    return p_over, p_push, p_under
+
+
+def score_matrix_ah_ev(
+    matrix: Sequence[Sequence[float]],
+    selection: str,
+    home_line: float,
+    odds: float,
+) -> float:
+    """Compute exact expected value of an Asian Handicap selection from a score matrix."""
+    ev = 0.0
+    for x, row in enumerate(matrix):
+        for y, p in enumerate(row):
+            prob = float(p)
+            if prob > 0.0:
+                ev += prob * settle_asian_handicap_profit(selection, home_line, x, y, odds)
+    return ev
+
+
+def score_matrix_ou_ev(
+    matrix: Sequence[Sequence[float]],
+    selection: str,
+    line: float,
+    odds: float,
+) -> float:
+    """Compute exact expected value of an Over/Under selection from a score matrix."""
+    ev = 0.0
+    for x, row in enumerate(matrix):
+        for y, p in enumerate(row):
+            prob = float(p)
+            if prob > 0.0:
+                ev += prob * settle_totals_profit(selection, line, x, y, odds)
+    return ev
+

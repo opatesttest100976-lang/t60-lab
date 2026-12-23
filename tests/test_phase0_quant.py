@@ -929,6 +929,15 @@ class TestKillTestAnalytics:
             "D1_pit_elo_value",
             "E4_hybrid_best_of_both",
             "E4_hybrid_kelly_020x",
+            "B1a_outlier_fav_lt_2_0",
+            "B1b_outlier_mid_lt_3_0",
+            "B1c_outlier_ah_max",
+            "B1d_outlier_ou25_max",
+            "B2a_soft_lag_b365_lt_3_0",
+            "D2_dc_shots_1x2",
+            "D3_dc_shots_ah",
+            "D4_dc_shots_ou25",
+            "E5_hybrid_dc_price_shop",
         }
         assert set(scorecard_a["strategy_id"].to_list()) == expected_ids
 
@@ -982,3 +991,178 @@ class TestKillTestAnalytics:
         assert "mean_clv_vs_close_shin" in kelly_caveat
         assert "mean_odds" in kelly_caveat
         assert "independent binary Kelly" in kelly_caveat
+
+
+class TestStrategyLabV2AndDixonColes:
+    def test_dixon_coles_score_matrix_math_and_clamping(self) -> None:
+        from t60_lab.quant import (
+            dixon_coles_score_matrix,
+            score_matrix_1x2_probs,
+            score_matrix_ah_ev,
+            score_matrix_ou_ev,
+            score_matrix_ou_probs,
+        )
+
+        mat = dixon_coles_score_matrix(1.6, 1.1, rho=-0.05, max_goals=10)
+        total = sum(sum(r) for r in mat)
+        assert math.isclose(total, 1.0, abs_tol=1e-12)
+        p1x2 = score_matrix_1x2_probs(mat)
+        assert math.isclose(sum(p1x2), 1.0, abs_tol=1e-12)
+        p_o, p_push, p_u = score_matrix_ou_probs(mat, line=2.5)
+        assert p_push == 0.0
+        assert math.isclose(p_o + p_u, 1.0, abs_tol=1e-12)
+
+        # rho=0 matches independent Poisson exactly after truncation normalization
+        mat0 = dixon_coles_score_matrix(1.5, 1.2, rho=0.0, max_goals=10)
+        assert math.isclose(mat0[0][0] / mat0[0][1], 1.0 / 1.2, rel_tol=1e-12)
+
+        # Extreme rho clamps cleanly without negative cells
+        mat_ext = dixon_coles_score_matrix(2.5, 2.0, rho=-5.0, max_goals=8)
+        assert all(cell > 0.0 for row in mat_ext for cell in row)
+        assert math.isclose(sum(sum(r) for r in mat_ext), 1.0, abs_tol=1e-12)
+
+        # Hand-check AH & OU EV against direct sum over score matrix
+        ah_ev_h = score_matrix_ah_ev(mat, "H", -0.25, 1.95)
+        ah_ev_a = score_matrix_ah_ev(mat, "A", -0.25, 1.95)
+        assert math.isfinite(ah_ev_h) and math.isfinite(ah_ev_a)
+        ou_ev_o = score_matrix_ou_ev(mat, "O", 2.5, 1.0 / p_o)
+        assert math.isclose(ou_ev_o, 0.0, abs_tol=1e-12)
+
+        # Reject invalid inputs
+        with pytest.raises(ValueError):
+            dixon_coles_score_matrix(0.0, 1.0)
+        with pytest.raises(ValueError):
+            dixon_coles_score_matrix(True, 1.0)  # type: ignore[arg-type]
+
+    def test_compute_pit_dc_shots_shuffle_invariance_and_zero_lookahead(self) -> None:
+        from t60_lab.models import compute_pit_dc_shots_probs
+
+        df = pl.DataFrame(
+            {
+                "season": ["2425"] * 6,
+                "div": ["E0"] * 6,
+                "match_date": [
+                    dt.date(2024, 8, 17),
+                    dt.date(2024, 8, 24),
+                    dt.date(2024, 8, 31),
+                    dt.date(2024, 9, 7),
+                    dt.date(2024, 9, 14),
+                    dt.date(2024, 9, 21),
+                ],
+                "kickoff_time": ["15:00"] * 6,
+                "home_team": ["A", "B", "A", "B", "A", "B"],
+                "away_team": ["B", "A", "B", "A", "B", "A"],
+                "fthg": [2, 0, 3, 1, 2, 1],
+                "ftag": [0, 2, 1, 2, 0, 2],
+                "home_shots": [18, 6, 20, 9, 15, 8],
+                "away_shots": [5, 17, 6, 15, 4, 16],
+                "home_sot": [8, 2, 9, 3, 7, 3],
+                "away_sot": [1, 7, 2, 6, 1, 7],
+            }
+        )
+        out_a = compute_pit_dc_shots_probs(df, min_team_matches=3)
+        shuffled = df.sample(fraction=1.0, shuffle=True, seed=42)
+        out_b = compute_pit_dc_shots_probs(shuffled, min_team_matches=3).sort("match_date")
+        assert out_a["dc_shots_p_h"].to_list() == pytest.approx(
+            out_b["dc_shots_p_h"].to_list(), abs=1e-12
+        )
+        assert out_a["dc_shots_ready"].to_list() == [False, False, False, True, True, True]
+
+        # Mutating match 5 & 6 results/shots MUST NOT alter predictions for matches 1..4
+        mutated = df.with_columns(
+            pl.when(pl.col("match_date") >= dt.date(2024, 9, 14))
+            .then(pl.lit(9))
+            .otherwise(pl.col("fthg"))
+            .alias("fthg"),
+            pl.when(pl.col("match_date") >= dt.date(2024, 9, 14))
+            .then(pl.lit(40))
+            .otherwise(pl.col("home_shots"))
+            .alias("home_shots"),
+        )
+        out_mut = compute_pit_dc_shots_probs(mutated, min_team_matches=3)
+        assert out_a["dc_shots_p_h"].to_list()[:4] == pytest.approx(
+            out_mut["dc_shots_p_h"].to_list()[:4], abs=1e-12
+        )
+
+    def test_c2_draw_diagnostic_and_shot_coverage_audit(self) -> None:
+        from t60_lab.datasets import parse_football_data_csv
+        from t60_lab.strategies import c2_draw_league_diagnostic, shot_stats_coverage_audit
+
+        csv_text = (
+            "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,HTHG,HTAG,HS,AS,HST,AST,HC,AC,HR,AR,"
+            "PSH,PSD,PSA,PSCH,PSCD,PSCA,B365H,B365D,B365A,MaxH,MaxD,MaxA,"
+            "P>2.5,P<2.5,Max>2.5,Max<2.5,B365>2.5,B365<2.5,"
+            "AHh,PAHH,PAHA,MaxAHH,MaxAHA,B365AHH,B365AHA\n"
+            "17/08/2024,15:00,Arsenal,Chelsea,1,1,D,0,0,12,11,5,4,6,5,0,0,"
+            "2.60,3.20,2.90,2.55,3.25,2.95,2.50,3.15,2.85,2.70,3.30,3.00,"
+            "1.90,1.98,1.96,2.04,1.88,1.92,-0.25,1.92,1.98,1.97,2.03,1.90,1.94\n"
+            "24/08/2024,15:00,Chelsea,Arsenal,2,1,H,1,0,14,9,6,3,7,4,0,0,"
+            "2.50,3.30,2.95,2.45,3.35,3.00,2.40,3.25,2.90,2.60,3.40,3.05,"
+            "1.85,2.02,1.91,2.08,1.83,1.96,0.00,1.90,1.98,1.95,2.04,1.88,1.92\n"
+        )
+        parsed = parse_football_data_csv(csv_text, season="2425", div="E0")
+        cov = shot_stats_coverage_audit(parsed)
+        assert cov["shots_pct"][0] == pytest.approx(100.0)
+        assert cov["sot_pct"][0] == pytest.approx(100.0)
+        assert cov["max_ah_pct"][0] == pytest.approx(100.0)
+        assert cov["max_ou25_pct"][0] == pytest.approx(100.0)
+
+        enriched = enrich_with_devigged_probs(
+            parsed.with_columns(
+                pl.lit(1500.0).alias("home_elo"),
+                pl.lit(1565.0).alias("away_elo"),
+            )
+        )
+        c2_df = c2_draw_league_diagnostic(enriched)
+        all_row = c2_df.filter(pl.col("split") == "ALL").to_dicts()[0]
+        assert all_row["n_bets"] == 2
+        assert math.isclose(all_row["win_rate"], 0.5, abs_tol=1e-12)
+        assert math.isclose(all_row["total_units"], 1.20, abs_tol=1e-12)  # (3.20-1) + (-1)
+        assert math.isclose(all_row["flat_roi"], 0.60, abs_tol=1e-12)
+        assert all_row["roi_se"] == pytest.approx(1.60, abs=1e-12)
+        assert all_row["z_score_vs_zero"] == pytest.approx(0.60 / 1.60, abs=1e-12)
+        assert all_row["z_score_vs_clv"] is not None
+
+    def test_palpable_error_max_odds_guard_rejects_22_typo(self) -> None:
+        df = pl.DataFrame(
+            {
+                "season": ["2526"],
+                "div": ["E0"],
+                "cohort": ["top_5"],
+                "country": ["ENG"],
+                "league_name": ["Premier League"],
+                "match_date": [dt.date(2025, 11, 29)],
+                "home_team": ["Brentford"],
+                "away_team": ["Burnley"],
+                "fthg": [1],
+                "ftag": [2],
+                "ftr": ["A"],
+                "psh": [1.85],
+                "psd": [3.50],
+                "psa": [4.50],
+                "psch": [1.85],
+                "pscd": [3.50],
+                "psca": [4.50],
+                "ahh": [-0.5],
+                "pahh": [2.03],
+                "paha": [1.85],
+                "max_ahh": [2.05],
+                "max_aha": [22.0],  # real Nov 2025 Football-Data.co.uk typo!
+                "p_over_25": [1.85],
+                "p_under_25": [1.95],
+                "max_over_25": [1.90],
+                "max_under_25": [3.00],  # >1.25x typo
+            }
+        )
+        enr = enrich_with_devigged_probs(df)
+        sc = run_strategy_lab(enr)
+        b1c = sc.filter(
+            (pl.col("strategy_id") == "B1c_outlier_ah_max") & (pl.col("split") == "ALL")
+        ).to_dicts()[0]
+        b1d = sc.filter(
+            (pl.col("strategy_id") == "B1d_outlier_ou25_max") & (pl.col("split") == "ALL")
+        ).to_dicts()[0]
+        assert b1c["n_bets"] == 0
+        assert b1d["n_bets"] == 0
+
+

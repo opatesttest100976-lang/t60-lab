@@ -110,6 +110,16 @@ REPORT_COLUMN_LABELS: dict[str, str] = {
     "odds_band": "Opening Odds Band",
     "hit_rate": "Actual Hit Rate",
     "shin_bias": "Shin Bias (Prob - Actual)",
+    # Strategy Lab v2 diagnostics
+    "shots_pct": "Has Shots (HS/AS) (%)",
+    "sot_pct": "Has Shots on Target (HST/AST) (%)",
+    "max_ah_pct": "Has Max Open AH (%)",
+    "max_ou25_pct": "Has Max Open O/U 2.5 (%)",
+    "b365_ah_pct": "Has Bet365 Open AH (%)",
+    "b365_ou25_pct": "Has Bet365 Open O/U 2.5 (%)",
+    "roi_se": "ROI Standard Error",
+    "z_score_vs_zero": "Z-Score vs 0% ROI",
+    "z_score_vs_clv": "Z-Score vs CLV",
 }
 
 
@@ -579,6 +589,7 @@ def calibration_benchmark(enriched_df: pl.DataFrame) -> pl.DataFrame:
         ("pinnacle_open_shin", "pin_open_shin_h", "pin_open_shin_d", "pin_open_shin_a"),
         ("pinnacle_open_mult", "pin_open_mult_h", "pin_open_mult_d", "pin_open_mult_a"),
         (elo_label, "elo_p_h", "elo_p_d", "elo_p_a"),
+        ("dc_shots_1x2", "dc_shots_p_h", "dc_shots_p_d", "dc_shots_p_a"),
     ]
 
     active_candidates: list[tuple[str, str, str, str]] = []
@@ -609,6 +620,10 @@ def calibration_benchmark(enriched_df: pl.DataFrame) -> pl.DataFrame:
 
     # Common-support intersection: every model is evaluated on the exact same matches.
     support_expr = pl.col("ftr").is_in(["H", "D", "A"])
+    if any(name == "dc_shots_1x2" for name, _, _, _ in active_candidates) and (
+        "dc_shots_ready" in cols
+    ):
+        support_expr = support_expr & pl.col("dc_shots_ready").fill_null(False)
     for _, col_h, col_d, col_a in active_candidates:
         support_expr = (
             support_expr

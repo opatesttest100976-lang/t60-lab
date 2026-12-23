@@ -34,6 +34,7 @@ from t60_lab.kill_test import (
     phantom_longshot_audit,
     rank_target_leagues,
 )
+from t60_lab.models import compute_pit_dc_shots_probs
 from t60_lab.quant import (
     baker_mchale_kelly_stake,
     closing_line_value,
@@ -41,6 +42,7 @@ from t60_lab.quant import (
     devig_multiplicative,
     devig_power,
     devig_shin,
+    dixon_coles_score_matrix,
     elo_1x2_probs,
     elo_expected_and_update,
     elo_mean_revert,
@@ -52,6 +54,10 @@ from t60_lab.quant import (
     multiclass_brier_score,
     multiclass_log_loss,
     overround,
+    score_matrix_1x2_probs,
+    score_matrix_ah_ev,
+    score_matrix_ou_ev,
+    score_matrix_ou_probs,
     settle_1x2_profit,
     settle_asian_handicap_profit,
     settle_totals_profit,
@@ -59,8 +65,10 @@ from t60_lab.quant import (
 from t60_lab.strategies import (
     DEFAULT_OOS_SEASONS,
     DEFAULT_TRAIN_SEASONS,
+    c2_draw_league_diagnostic,
     odds_band_diagnostic,
     run_strategy_lab,
+    shot_stats_coverage_audit,
 )
 
 __version__ = "0.1.0"
@@ -76,14 +84,17 @@ __all__ = [
     "__version__",
     "baker_mchale_kelly_stake",
     "build_entity_resolution_map",
+    "c2_draw_league_diagnostic",
     "calibration_benchmark",
     "closing_line_value",
+    "compute_pit_dc_shots_probs",
     "compute_pit_elo",
     "decode_csv_bytes",
     "devig_consensus_worst_case",
     "devig_multiplicative",
     "devig_power",
     "devig_shin",
+    "dixon_coles_score_matrix",
     "elo_1x2_probs",
     "elo_expected_and_update",
     "elo_mean_revert",
@@ -117,8 +128,13 @@ __all__ = [
     "rank_target_leagues",
     "run_strategy_lab",
     "save_parquet",
+    "score_matrix_1x2_probs",
+    "score_matrix_ah_ev",
+    "score_matrix_ou_ev",
+    "score_matrix_ou_probs",
     "season_start_dates",
     "settle_1x2_profit",
     "settle_asian_handicap_profit",
     "settle_totals_profit",
+    "shot_stats_coverage_audit",
 ]

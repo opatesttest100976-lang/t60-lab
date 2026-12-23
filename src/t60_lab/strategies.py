@@ -14,9 +14,13 @@ import polars as pl
 
 from t60_lab.quant import (
     closing_line_value,
+    devig_consensus_worst_case,
+    dixon_coles_score_matrix,
     fractional_kelly_stake,
+    score_matrix_ah_ev,
     settle_1x2_profit,
     settle_asian_handicap_profit,
+    settle_totals_profit,
 )
 
 DEFAULT_TRAIN_SEASONS: tuple[str, ...] = ("2122", "2223", "2324")
@@ -48,6 +52,35 @@ ODDS_BAND_SCHEMA: dict[str, pl.DataType] = {
     "shin_bias": pl.Float64,
     "flat_roi": pl.Float64,
     "mean_clv_vs_close_shin": pl.Float64,
+}
+
+C2_DIAGNOSTIC_SCHEMA: dict[str, pl.DataType] = {
+    "cohort": pl.Utf8,
+    "div": pl.Utf8,
+    "league_name": pl.Utf8,
+    "split": pl.Utf8,
+    "n_bets": pl.Int64,
+    "win_rate": pl.Float64,
+    "mean_odds": pl.Float64,
+    "flat_roi": pl.Float64,
+    "total_units": pl.Float64,
+    "mean_clv_vs_close_shin": pl.Float64,
+    "roi_se": pl.Float64,
+    "z_score_vs_zero": pl.Float64,
+    "z_score_vs_clv": pl.Float64,
+}
+
+SHOT_COVERAGE_SCHEMA: dict[str, pl.DataType] = {
+    "cohort": pl.Utf8,
+    "div": pl.Utf8,
+    "league_name": pl.Utf8,
+    "n_matches": pl.Int64,
+    "shots_pct": pl.Float64,
+    "sot_pct": pl.Float64,
+    "max_ah_pct": pl.Float64,
+    "max_ou25_pct": pl.Float64,
+    "b365_ah_pct": pl.Float64,
+    "b365_ou25_pct": pl.Float64,
 }
 
 
@@ -271,6 +304,133 @@ def odds_band_diagnostic(
     return pl.DataFrame(out_rows, schema=ODDS_BAND_SCHEMA)
 
 
+def shot_stats_coverage_audit(matches_df: pl.DataFrame) -> pl.DataFrame:
+    """Audit percentage coverage of shots, SOT, Max/Bet365 AH, and O/U 2.5 per league."""
+    if matches_df.height == 0:
+        return pl.DataFrame(schema=SHOT_COVERAGE_SCHEMA)
+    cols = set(matches_df.columns)
+
+    def _pair_pct(c1: str, c2: str) -> pl.Expr:
+        if c1 not in cols or c2 not in cols:
+            return pl.lit(0.0)
+        return (pl.col(c1).is_not_null() & pl.col(c2).is_not_null()).mean() * 100.0
+
+    return (
+        matches_df.group_by(["cohort", "div", "league_name"])
+        .agg(
+            pl.len().cast(pl.Int64).alias("n_matches"),
+            _pair_pct("home_shots", "away_shots").round(2).alias("shots_pct"),
+            _pair_pct("home_sot", "away_sot").round(2).alias("sot_pct"),
+            _pair_pct("max_ahh", "max_aha").round(2).alias("max_ah_pct"),
+            _pair_pct("max_over_25", "max_under_25").round(2).alias("max_ou25_pct"),
+            _pair_pct("b365_ahh", "b365_aha").round(2).alias("b365_ah_pct"),
+            _pair_pct("b365_over_25", "b365_under_25").round(2).alias("b365_ou25_pct"),
+        )
+        .sort(["cohort", "div"])
+    )
+
+
+def _sample_se(values: Sequence[float]) -> float | None:
+    n = len(values)
+    if n < 2:
+        return None
+    mean_v = sum(values) / n
+    var = sum((v - mean_v) ** 2 for v in values) / (n - 1)
+    return math.sqrt(var / n)
+
+
+def c2_draw_league_diagnostic(
+    enriched_df: pl.DataFrame,
+    *,
+    train_seasons: Sequence[str] = DEFAULT_TRAIN_SEASONS,
+    oos_seasons: Sequence[str] = DEFAULT_OOS_SEASONS,
+    home_adv: float = 65.0,
+) -> pl.DataFrame:
+    """Break down C2_filtered_draw by league and split with ROI standard errors & z-scores."""
+    rows = _extract_sorted_rows(enriched_df)
+    if not rows:
+        return pl.DataFrame(schema=C2_DIAGNOSTIC_SCHEMA)
+
+    train_set = set(train_seasons)
+    oos_set = set(oos_seasons)
+    buckets: dict[tuple[str, str, str, str], list[dict[str, float | None]]] = {}
+
+    for row in rows:
+        ftr = row.get("ftr")
+        if ftr not in ("H", "D", "A"):
+            continue
+        ps_d = _finite_odds(row.get("psd"))
+        p_close_d = _finite_prob(row.get("pin_close_shin_d"))
+        home_elo = _finite_float(row.get("home_elo"))
+        away_elo = _finite_float(row.get("away_elo"))
+        if ps_d is None or home_elo is None or away_elo is None:
+            continue
+        if not (3.00 <= ps_d <= 4.00 and abs((home_elo + home_adv) - away_elo) <= 60.0):
+            continue
+
+        cohort = str(row.get("cohort") or "unknown")
+        div = str(row.get("div") or "UNK")
+        league_name = str(row.get("league_name") or div)
+        season = str(row.get("season") or "")
+        split_name = _split_label(season, train_set, oos_set)
+        profit = settle_1x2_profit("D", str(ftr), ps_d)
+        clv = closing_line_value(ps_d, p_close_d) if p_close_d is not None else None
+        rec: dict[str, float | None] = {
+            "won": 1.0 if ftr == "D" else 0.0,
+            "odds": ps_d,
+            "profit": profit,
+            "clv": clv,
+        }
+        buckets.setdefault((cohort, div, league_name, "ALL"), []).append(rec)
+        if split_name in ("2122_2324_ref", "2425_2526_oos"):
+            buckets.setdefault((cohort, div, league_name, split_name), []).append(rec)
+
+    out_rows: list[dict[str, object]] = []
+    for (cohort, div, league_name, split_name), items in sorted(buckets.items()):
+        n = len(items)
+        profits = [float(x["profit"]) for x in items]
+        clv_vals = [float(x["clv"]) for x in items if x["clv"] is not None]
+        total_units = sum(profits)
+        flat_roi = total_units / n
+        mean_clv = (sum(clv_vals) / len(clv_vals)) if clv_vals else None
+        se = _sample_se(profits)
+        z_zero = (flat_roi / se) if (se is not None and se > 0.0) else None
+        z_clv = (
+            ((flat_roi - mean_clv) / se)
+            if (se is not None and se > 0.0 and mean_clv is not None)
+            else None
+        )
+        out_rows.append(
+            {
+                "cohort": cohort,
+                "div": div,
+                "league_name": league_name,
+                "split": split_name,
+                "n_bets": n,
+                "win_rate": sum(float(x["won"]) for x in items) / n,
+                "mean_odds": sum(float(x["odds"]) for x in items) / n,
+                "flat_roi": flat_roi,
+                "total_units": total_units,
+                "mean_clv_vs_close_shin": mean_clv,
+                "roi_se": se,
+                "z_score_vs_zero": z_zero,
+                "z_score_vs_clv": z_clv,
+            }
+        )
+
+    if not out_rows:
+        return pl.DataFrame(schema=C2_DIAGNOSTIC_SCHEMA)
+    return pl.DataFrame(out_rows, schema=C2_DIAGNOSTIC_SCHEMA)
+
+
+def _valid_pair_odds(o1: object, o2: object) -> tuple[float, float] | None:
+    a = _finite_odds(o1)
+    b = _finite_odds(o2)
+    if a is None or b is None:
+        return None
+    return a, b
+
+
 def run_strategy_lab(
     enriched_df: pl.DataFrame,
     *,
@@ -366,6 +526,51 @@ def run_strategy_lab(
             "mean_clv_vs_close_shin and mean_odds are unweighted bet averages; "
             "independent binary Kelly on rare simultaneous H+A fires.",
         ),
+        (
+            "B1a_outlier_fav_lt_2_0",
+            "Max open odds < 2.00 vs Pinnacle open Shin (edge >= 1.5%)",
+            "paper_proxy_only — MaxH/D/A hides bookmaker identity, limits, and stale access.",
+        ),
+        (
+            "B1b_outlier_mid_lt_3_0",
+            "Max open odds < 3.00 vs Pinnacle open Shin (edge >= 1.5%)",
+            "paper_proxy_only — tests price shopping without >=3.00 longshot drag.",
+        ),
+        (
+            "B1c_outlier_ah_max",
+            "Max open AH vs Pinnacle open AH worst-case devig (edge >= 1.5%)",
+            "paper_proxy_only — exact quarter-line AH settlement; CLV omitted (diff book).",
+        ),
+        (
+            "B1d_outlier_ou25_max",
+            "Max open O/U 2.5 vs Pinnacle open O/U 2.5 devig (edge >= 1.5%)",
+            "paper_proxy_only — exact totals settlement; CLV omitted (diff book).",
+        ),
+        (
+            "B2a_soft_lag_b365_lt_3_0",
+            "Bet365 open odds < 3.00 vs Pinnacle open Shin (edge >= 1.5%)",
+            "soft_book_gubbing_risk — Bet365 limits winners; intraday lag needs Move #2.",
+        ),
+        (
+            "D2_dc_shots_1x2",
+            "Rolling Shots Dixon-Coles 1X2 value (edge >= 3%, odds < 3.50)",
+            "Strictly PIT shots/SOT xG proxy; requires dc_shots_ready (min_team_matches).",
+        ),
+        (
+            "D3_dc_shots_ah",
+            "Rolling Shots Dixon-Coles AH value (EV >= 2.5%, exact split-stake)",
+            "Exact score-matrix AH EV at opening PAHH/PAHA; CLV vs 1X2 close omitted.",
+        ),
+        (
+            "D4_dc_shots_ou25",
+            "Rolling Shots Dixon-Coles O/U 2.5 value (edge >= 2.5%)",
+            "Exact totals settlement at opening P>2.5/P<2.5; CLV vs close omitted.",
+        ),
+        (
+            "E5_hybrid_dc_price_shop",
+            "Max open < 3.00: Pin wc edge >= 1.5% AND 75/25 DC blend >= 1.5%",
+            "paper_proxy_only — combines sharp price shopping with PIT Shots Dixon-Coles.",
+        ),
     ]
 
     bets_by_strat: dict[str, list[dict[str, object]]] = {sid: [] for sid, _, _ in strategy_meta}
@@ -373,15 +578,15 @@ def run_strategy_lab(
     outcome_specs = (
         (
             "H", "psh", "maxh", "b365h",
-            "pin_open_pow_h", "pin_open_shin_h", "pin_close_shin_h", "elo_p_h",
+            "pin_open_pow_h", "pin_open_shin_h", "pin_close_shin_h", "elo_p_h", "dc_shots_p_h",
         ),
         (
             "D", "psd", "maxd", "b365d",
-            "pin_open_pow_d", "pin_open_shin_d", "pin_close_shin_d", "elo_p_d",
+            "pin_open_pow_d", "pin_open_shin_d", "pin_close_shin_d", "elo_p_d", "dc_shots_p_d",
         ),
         (
             "A", "psa", "maxa", "b365a",
-            "pin_open_pow_a", "pin_open_shin_a", "pin_close_shin_a", "elo_p_a",
+            "pin_open_pow_a", "pin_open_shin_a", "pin_close_shin_a", "elo_p_a", "dc_shots_p_a",
         ),
     )
 
@@ -395,6 +600,12 @@ def run_strategy_lab(
         pin_open_vig = _finite_float(row.get("pin_open_vig"))
         home_elo = _finite_float(row.get("home_elo"))
         away_elo = _finite_float(row.get("away_elo"))
+        raw_dc_ready = row.get("dc_shots_ready")
+        dc_ready = bool(raw_dc_ready) if raw_dc_ready is not None else False
+        dc_lam_h = _finite_float(row.get("dc_shots_lam_h"))
+        dc_lam_a = _finite_float(row.get("dc_shots_lam_a"))
+        fthg_i = _nonneg_int(row.get("fthg"))
+        ftag_i = _nonneg_int(row.get("ftag"))
 
         def _add_bet(
             strat_id: str,
@@ -417,13 +628,22 @@ def run_strategy_lab(
 
         # 1X2 strategies
         for (
-            out_code, ps_col, max_col, b365_col, pow_col, shin_col, close_col, elo_col
+            out_code,
+            ps_col,
+            max_col,
+            b365_col,
+            pow_col,
+            shin_col,
+            close_col,
+            elo_col,
+            dc_col,
         ) in outcome_specs:
             ps_o = _finite_odds(row.get(ps_col))
             p_shin = _finite_prob(row.get(shin_col))
             p_pow = _finite_prob(row.get(pow_col))
             p_close = _finite_prob(row.get(close_col))
             p_elo = _finite_prob(row.get(elo_col))
+            p_dc = _finite_prob(row.get(dc_col))
             max_o = _finite_odds(row.get(max_col))
             b365_o = _finite_odds(row.get(b365_col))
 
@@ -440,6 +660,15 @@ def run_strategy_lab(
                     _add_bet("B4_flb_fav_lt_1_5", split_name, ps_o, ps_profit, ps_clv)
                 elif ps_o >= 5.00:
                     _add_bet("B4_flb_longshot_ge_5_0", split_name, ps_o, ps_profit, ps_clv)
+
+                # D2: Rolling Shots Dixon-Coles 1X2 value
+                if (
+                    dc_ready
+                    and p_dc is not None
+                    and ps_o < 3.50
+                    and (p_dc * ps_o - 1.0) >= 0.03
+                ):
+                    _add_bet("D2_dc_shots_1x2", split_name, ps_o, ps_profit, ps_clv)
 
                 if p_elo is not None:
                     elo_ev = p_elo * ps_o - 1.0
@@ -498,34 +727,145 @@ def run_strategy_lab(
                     _add_bet("C2_filtered_draw", split_name, ps_o, ps_profit, ps_clv)
 
             # B1: Market outlier proxy (Max opening odds vs Pinnacle open Shin)
-            if max_o is not None and p_shin is not None and (max_o * p_shin - 1.0) >= 0.02:
+            if max_o is not None and p_shin is not None:
+                max_edge = max_o * p_shin - 1.0
                 max_profit = settle_1x2_profit(out_code, ftr_str, max_o)
                 max_clv = closing_line_value(max_o, p_close) if p_close is not None else None
-                _add_bet("B1_market_outlier_proxy", split_name, max_o, max_profit, max_clv)
+                if max_edge >= 0.02:
+                    _add_bet("B1_market_outlier_proxy", split_name, max_o, max_profit, max_clv)
+                if ps_o is not None and max_o <= 1.25 * ps_o:
+                    if max_o < 2.00 and max_edge >= 0.015:
+                        _add_bet(
+                            "B1a_outlier_fav_lt_2_0", split_name, max_o, max_profit, max_clv
+                        )
+                    if max_o < 3.00 and max_edge >= 0.015:
+                        _add_bet(
+                            "B1b_outlier_mid_lt_3_0", split_name, max_o, max_profit, max_clv
+                        )
+                    # E5: Hybrid DC shots + Max price shopping (< 3.00)
+                    if dc_ready and p_pow is not None and p_dc is not None and max_o < 3.00:
+                        p_wc = min(p_pow, p_shin)
+                        p_blend_dc = 0.75 * p_wc + 0.25 * p_dc
+                        if (
+                            (max_o * p_wc - 1.0) >= 0.015
+                            and (max_o * p_blend_dc - 1.0) >= 0.015
+                        ):
+                            _add_bet(
+                                "E5_hybrid_dc_price_shop",
+                                split_name,
+                                max_o,
+                                max_profit,
+                                max_clv,
+                            )
 
             # B2: Soft book lag (Bet365 opening odds vs Pinnacle open Shin)
-            if b365_o is not None and p_shin is not None and (b365_o * p_shin - 1.0) >= 0.03:
+            if b365_o is not None and p_shin is not None:
+                b365_edge = b365_o * p_shin - 1.0
                 b365_profit = settle_1x2_profit(out_code, ftr_str, b365_o)
                 b365_clv = closing_line_value(b365_o, p_close) if p_close is not None else None
-                _add_bet("B2_soft_lag_b365", split_name, b365_o, b365_profit, b365_clv)
+                if b365_edge >= 0.03:
+                    _add_bet("B2_soft_lag_b365", split_name, b365_o, b365_profit, b365_clv)
+                if b365_o < 3.00 and b365_edge >= 0.015:
+                    _add_bet(
+                        "B2a_soft_lag_b365_lt_3_0", split_name, b365_o, b365_profit, b365_clv
+                    )
 
-        # A3: Asian Handicap favorite (exact split-stake quarter-line settlement)
+        # Asian Handicap strategies (A3, B1c, D3)
         ahh = _finite_float(row.get("ahh"))
-        fthg_i = _nonneg_int(row.get("fthg"))
-        ftag_i = _nonneg_int(row.get("ftag"))
-        if ahh is not None and fthg_i is not None and ftag_i is not None:
-            # Guard quarter-line validity before settling
-            if abs(ahh * 4.0 - round(ahh * 4.0)) <= 1e-9:
-                if ahh <= -0.5:
-                    pahh = _finite_odds(row.get("pahh"))
-                    if pahh is not None:
-                        ah_profit = settle_asian_handicap_profit("H", ahh, fthg_i, ftag_i, pahh)
-                        _add_bet("A3_ah_favorite", split_name, pahh, ah_profit, None)
-                elif ahh >= 0.5:
-                    paha = _finite_odds(row.get("paha"))
-                    if paha is not None:
-                        ah_profit = settle_asian_handicap_profit("A", ahh, fthg_i, ftag_i, paha)
-                        _add_bet("A3_ah_favorite", split_name, paha, ah_profit, None)
+        if (
+            ahh is not None
+            and fthg_i is not None
+            and ftag_i is not None
+            and abs(ahh * 4.0 - round(ahh * 4.0)) <= 1e-9
+        ):
+            pahh = _finite_odds(row.get("pahh"))
+            paha = _finite_odds(row.get("paha"))
+            max_ahh = _finite_odds(row.get("max_ahh"))
+            max_aha = _finite_odds(row.get("max_aha"))
+
+            # A3: AH favorite
+            if ahh <= -0.5 and pahh is not None:
+                ah_profit = settle_asian_handicap_profit("H", ahh, fthg_i, ftag_i, pahh)
+                _add_bet("A3_ah_favorite", split_name, pahh, ah_profit, None)
+            elif ahh >= 0.5 and paha is not None:
+                ah_profit = settle_asian_handicap_profit("A", ahh, fthg_i, ftag_i, paha)
+                _add_bet("A3_ah_favorite", split_name, paha, ah_profit, None)
+
+            # B1c: Max open AH vs Pinnacle open AH worst-case devig (guards >1.25x typos)
+            pin_ah_pair = _valid_pair_odds(pahh, paha)
+            if pin_ah_pair is not None:
+                ah_wc = devig_consensus_worst_case(pin_ah_pair)
+                if (
+                    max_ahh is not None
+                    and max_ahh <= 1.25 * pin_ah_pair[0]
+                    and (max_ahh * ah_wc[0] - 1.0) >= 0.015
+                ):
+                    prof = settle_asian_handicap_profit("H", ahh, fthg_i, ftag_i, max_ahh)
+                    _add_bet("B1c_outlier_ah_max", split_name, max_ahh, prof, None)
+                if (
+                    max_aha is not None
+                    and max_aha <= 1.25 * pin_ah_pair[1]
+                    and (max_aha * ah_wc[1] - 1.0) >= 0.015
+                ):
+                    prof = settle_asian_handicap_profit("A", ahh, fthg_i, ftag_i, max_aha)
+                    _add_bet("B1c_outlier_ah_max", split_name, max_aha, prof, None)
+
+            # D3: Rolling Shots Dixon-Coles AH value
+            if dc_ready and dc_lam_h is not None and dc_lam_a is not None and (
+                dc_lam_h > 0.0 and dc_lam_a > 0.0
+            ):
+                dc_mat = dixon_coles_score_matrix(dc_lam_h, dc_lam_a)
+                if pahh is not None and score_matrix_ah_ev(dc_mat, "H", ahh, pahh) >= 0.025:
+                    prof = settle_asian_handicap_profit("H", ahh, fthg_i, ftag_i, pahh)
+                    _add_bet("D3_dc_shots_ah", split_name, pahh, prof, None)
+                if paha is not None and score_matrix_ah_ev(dc_mat, "A", ahh, paha) >= 0.025:
+                    prof = settle_asian_handicap_profit("A", ahh, fthg_i, ftag_i, paha)
+                    _add_bet("D3_dc_shots_ah", split_name, paha, prof, None)
+
+        # Over/Under 2.5 strategies (B1d, D4)
+        if fthg_i is not None and ftag_i is not None:
+            p_o25 = _finite_odds(row.get("p_over_25"))
+            p_u25 = _finite_odds(row.get("p_under_25"))
+            max_o25 = _finite_odds(row.get("max_over_25"))
+            max_u25 = _finite_odds(row.get("max_under_25"))
+            dc_p_o25 = _finite_prob(row.get("dc_shots_p_over25"))
+            dc_p_u25 = _finite_prob(row.get("dc_shots_p_under25"))
+
+            # B1d: Max open O/U 2.5 vs Pinnacle open O/U 2.5 devig (guards >1.25x typos)
+            pin_ou_pair = _valid_pair_odds(p_o25, p_u25)
+            if pin_ou_pair is not None:
+                ou_wc = devig_consensus_worst_case(pin_ou_pair)
+                if (
+                    max_o25 is not None
+                    and max_o25 <= 1.25 * pin_ou_pair[0]
+                    and (max_o25 * ou_wc[0] - 1.0) >= 0.015
+                ):
+                    prof = settle_totals_profit("O", 2.5, fthg_i, ftag_i, max_o25)
+                    _add_bet("B1d_outlier_ou25_max", split_name, max_o25, prof, None)
+                if (
+                    max_u25 is not None
+                    and max_u25 <= 1.25 * pin_ou_pair[1]
+                    and (max_u25 * ou_wc[1] - 1.0) >= 0.015
+                ):
+                    prof = settle_totals_profit("U", 2.5, fthg_i, ftag_i, max_u25)
+                    _add_bet("B1d_outlier_ou25_max", split_name, max_u25, prof, None)
+
+            # D4: Rolling Shots Dixon-Coles O/U 2.5 value
+            if dc_ready:
+                if (
+                    p_o25 is not None
+                    and dc_p_o25 is not None
+                    and (dc_p_o25 * p_o25 - 1.0) >= 0.025
+                ):
+                    prof = settle_totals_profit("O", 2.5, fthg_i, ftag_i, p_o25)
+                    _add_bet("D4_dc_shots_ou25", split_name, p_o25, prof, None)
+                if (
+                    p_u25 is not None
+                    and dc_p_u25 is not None
+                    and (dc_p_u25 * p_u25 - 1.0) >= 0.025
+                ):
+                    prof = settle_totals_profit("U", 2.5, fthg_i, ftag_i, p_u25)
+                    _add_bet("D4_dc_shots_ou25", split_name, p_u25, prof, None)
 
     scorecard_rows: list[dict[str, object]] = []
     for strat_id, strat_name, caveat in strategy_meta:

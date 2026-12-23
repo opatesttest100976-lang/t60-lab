@@ -82,6 +82,16 @@ FOOTBALL_DATA_SCHEMA: dict[str, pl.DataType] = {
     "fthg": pl.Int64,
     "ftag": pl.Int64,
     "ftr": pl.Utf8,
+    "hthg": pl.Int64,
+    "htag": pl.Int64,
+    "home_shots": pl.Int64,
+    "away_shots": pl.Int64,
+    "home_sot": pl.Int64,
+    "away_sot": pl.Int64,
+    "home_corners": pl.Int64,
+    "away_corners": pl.Int64,
+    "home_red": pl.Int64,
+    "away_red": pl.Int64,
     "psh": pl.Float64,
     "psd": pl.Float64,
     "psa": pl.Float64,
@@ -116,6 +126,14 @@ FOOTBALL_DATA_SCHEMA: dict[str, pl.DataType] = {
     "ahch": pl.Float64,
     "pcahh": pl.Float64,
     "pcaha": pl.Float64,
+    "b365_over_25": pl.Float64,
+    "b365_under_25": pl.Float64,
+    "max_over_25": pl.Float64,
+    "max_under_25": pl.Float64,
+    "b365_ahh": pl.Float64,
+    "b365_aha": pl.Float64,
+    "max_ahh": pl.Float64,
+    "max_aha": pl.Float64,
     "source_url": pl.Utf8,
     "ingested_at_utc": pl.Utf8,
 }
@@ -174,6 +192,27 @@ _FLOAT_FIELD_MAP: tuple[tuple[str, str], ...] = (
     ("ahch", "AHCh"),
     ("pcahh", "PCAHH"),
     ("pcaha", "PCAHA"),
+    ("b365_over_25", "B365>2.5"),
+    ("b365_under_25", "B365<2.5"),
+    ("max_over_25", "Max>2.5"),
+    ("max_under_25", "Max<2.5"),
+    ("b365_ahh", "B365AHH"),
+    ("b365_aha", "B365AHA"),
+    ("max_ahh", "MaxAHH"),
+    ("max_aha", "MaxAHA"),
+)
+
+_INT_FIELD_MAP: tuple[tuple[str, str], ...] = (
+    ("hthg", "HTHG"),
+    ("htag", "HTAG"),
+    ("home_shots", "HS"),
+    ("away_shots", "AS"),
+    ("home_sot", "HST"),
+    ("away_sot", "AST"),
+    ("home_corners", "HC"),
+    ("away_corners", "AC"),
+    ("home_red", "HR"),
+    ("away_red", "AR"),
 )
 
 # Canonical Football-Data.co.uk -> Club Elo alias overrides across all 10 leagues.
@@ -432,6 +471,8 @@ def parse_football_data_csv(
         }
         for target_col, src_col in _FLOAT_FIELD_MAP:
             record[target_col] = _parse_float(normalized.get(src_col))
+        for target_col, src_col in _INT_FIELD_MAP:
+            record[target_col] = _parse_int(normalized.get(src_col))
         rows.append(record)
 
     if not rows:
